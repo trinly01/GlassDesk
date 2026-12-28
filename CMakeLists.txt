@@ -37,8 +37,20 @@ add_library(glassdesk-platform STATIC
 target_include_directories(glassdesk-platform PUBLIC src)
 target_link_libraries(glassdesk-platform PUBLIC glassdesk-core PRIVATE hid setupapi dxgi)
 
+add_library(glassdesk-render STATIC
+    src/render/d3d11_backend.cpp
+    src/render/scene_renderer.cpp
+    src/tracking/imu_tracker.cpp
+)
+
+target_include_directories(glassdesk-render PUBLIC src)
+target_link_libraries(glassdesk-render PUBLIC glassdesk-platform PRIVATE d3d11 d3dcompiler dxgi)
+
 add_executable(glassdesk-probe src/probe/main.cpp)
 target_link_libraries(glassdesk-probe PRIVATE glassdesk-platform)
+
+add_executable(glassdesk src/app/main.cpp)
+target_link_libraries(glassdesk PRIVATE glassdesk-render)
 
 add_executable(glassdesk-tests tests/test_protocol.cpp)
 target_link_libraries(glassdesk-tests PRIVATE glassdesk-core)
