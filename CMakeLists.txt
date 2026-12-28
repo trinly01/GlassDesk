@@ -41,6 +41,7 @@ add_library(glassdesk-render STATIC
     src/render/d3d11_backend.cpp
     src/render/scene_renderer.cpp
     src/tracking/imu_tracker.cpp
+    src/capture/desktop_duplication.cpp
 )
 
 target_include_directories(glassdesk-render PUBLIC src)

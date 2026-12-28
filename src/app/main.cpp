@@ -4,6 +4,7 @@
 // wall with a waitable flip-model swapchain on the output-owning adapter, and
 // late-latches fused head orientation on a dedicated IMU thread.
 
+#include "capture/desktop_duplication.h"
 #include "core/math3d.h"
 #include "platform/dxgi_topology.h"
 #include "render/d3d11_backend.h"
@@ -11,6 +12,7 @@
 #include "tracking/imu_tracker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -27,8 +29,27 @@ namespace {
 
 using namespace glassdesk;
 
+std::atomic_bool g_consoleCloseRequested = false;
+
+// The IMU stream is a device state change that must be reliably stopped even
+// when the console window is closed or the user presses Ctrl+C.
+BOOL WINAPI consoleControlHandler(DWORD controlType) {
+    switch (controlType) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        g_consoleCloseRequested.store(true, std::memory_order_relaxed);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 struct Options {
     std::wstring outputName;      // empty: auto-detect XREAL output
+    std::wstring captureName;     // empty: auto-pick; L"none" disables capture
     bool noTracking = false;
     bool trackTest = false;
     float verticalFovDeg = 23.5f;
@@ -44,6 +65,8 @@ void printUsage() {
         L"\n"
         L"Options:\n"
         L"  --output \\\\.\\DISPLAY2   render to this output instead of auto-detecting\n"
+        L"  --capture \\\\.\\DISPLAY1  capture this output into the central panel\n"
+        L"  --no-capture            procedural test panel instead of desktop capture\n"
         L"  --no-tracking           render without the IMU (static wall)\n"
         L"  --track-test            console-only orientation validation, no window\n"
         L"  --fov-deg N             vertical field of view in degrees (default 23.5)\n"
@@ -63,6 +86,13 @@ bool parseOptions(int argc, wchar_t* argv[], Options& options) {
                 return false;
             }
             options.outputName = argv[index];
+        } else if (arg == L"--capture") {
+            if (++index >= argc) {
+                return false;
+            }
+            options.captureName = argv[index];
+        } else if (arg == L"--no-capture") {
+            options.captureName = L"none";
         } else if (arg == L"--no-tracking") {
             options.noTracking = true;
         } else if (arg == L"--track-test") {
@@ -260,6 +290,8 @@ int wmain(int argc, wchar_t* argv[]) {
         return options.help ? 0 : 1;
     }
 
+    SetConsoleCtrlHandler(consoleControlHandler, TRUE);
+
     if (options.trackTest) {
         return runTrackTest();
     }
@@ -305,6 +337,33 @@ int wmain(int argc, wchar_t* argv[]) {
     adapter->GetDesc1(&adapterDesc);
     std::wcout << L"Render adapter: " << adapterDesc.Description << L"\n";
 
+    // Pick the capture output. Default: the first other attached output on the
+    // same adapter — for the target handheld that is the internal panel, and
+    // staying on one adapter avoids every cross-GPU copy.
+    std::optional<DxgiOutputInfo> captureOutput;
+    if (options.captureName == L"none") {
+        // Procedural test pattern instead of capture.
+    } else if (!options.captureName.empty()) {
+        captureOutput = findOutputByName(topology, options.captureName);
+        if (!captureOutput) {
+            std::wcerr << L"capture output not found: " << options.captureName << L"\n";
+        }
+    } else {
+        for (const DxgiAdapterInfo& adapterInfo : topology.adapters) {
+            if (adapterInfo.luid != static_cast<int64_t>(
+                    (static_cast<uint64_t>(adapterDesc.AdapterLuid.HighPart) << 32) |
+                    static_cast<uint32_t>(adapterDesc.AdapterLuid.LowPart))) {
+                continue;
+            }
+            for (const DxgiOutputInfo& candidate : adapterInfo.outputs) {
+                if (candidate.attachedToDesktop && candidate.deviceName != output->deviceName) {
+                    captureOutput = candidate;
+                    break;
+                }
+            }
+        }
+    }
+
     D3D11PresentTarget target;
     try {
         target.initialize(adapter.Get(), app.hwnd, width, height, 1);
@@ -333,6 +392,23 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     }
 
+    // Capture is created on the render device itself when the output shares the
+    // adapter, which is the zero-cross-GPU-copy path this machine is built around.
+    DesktopDuplication duplication;
+    bool capturing = false;
+    if (captureOutput) {
+        try {
+            duplication.initialize(target.device(), target.context(), captureOutput->deviceName);
+            capturing = true;
+            std::wcout << L"Capturing " << captureOutput->deviceName
+                       << L" (" << duplication.width() << L"x" << duplication.height() << L")\n";
+        } catch (const std::exception& error) {
+            std::cerr << "capture initialization failed: " << error.what() << "\n";
+        }
+    } else if (options.captureName != L"none") {
+        std::wcout << L"No same-adapter capture output found; using test pattern\n";
+    }
+
     // Default productivity layout: one large central panel. Distances in meters.
     std::vector<SpatialPanel> panels;
     {
@@ -358,7 +434,7 @@ int wmain(int argc, wchar_t* argv[]) {
 
     std::wcout << L"Rendering. R = recenter, Escape = quit.\n";
 
-    while (!app.quitRequested) {
+    while (!app.quitRequested && !g_consoleCloseRequested.load(std::memory_order_relaxed)) {
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&message);
@@ -406,6 +482,21 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         recenterLatch = rDown;
 
+        if (capturing) {
+            duplication.updateFrame();
+            if (duplication.texture() != nullptr) {
+                panels[0].texture = duplication.texture();
+                panels[0].useTexture = true;
+                // Keep the panel aspect locked to the captured desktop aspect.
+                if (duplication.height() != 0) {
+                    const float captureAspect =
+                        static_cast<float>(duplication.width()) /
+                        static_cast<float>(duplication.height());
+                    panels[0].heightMeters = panels[0].widthMeters / captureAspect;
+                }
+            }
+        }
+
         try {
             renderer.render(
                 target,
@@ -436,12 +527,13 @@ int wmain(int argc, wchar_t* argv[]) {
 
             const TrackerStats ts = tracker.stats();
             std::printf(
-                "fps=%.1f dxgi-presents=%u imu-packets=%llu timeouts=%llu gaps=%llu\n",
+                "fps=%.1f dxgi-presents=%u imu-packets=%llu timeouts=%llu gaps=%llu captured=%llu\n",
                 fps,
                 presents,
                 static_cast<unsigned long long>(ts.sensorPackets),
                 static_cast<unsigned long long>(ts.readTimeouts),
-                static_cast<unsigned long long>(ts.deviceTimestampGaps));
+                static_cast<unsigned long long>(ts.deviceTimestampGaps),
+                static_cast<unsigned long long>(duplication.framesCaptured()));
             statsWindowStart = statsNow;
             statsWindowFrames = 0;
         }
