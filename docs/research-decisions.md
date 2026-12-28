@@ -1,0 +1,158 @@
+# Research decisions
+
+Date: 2026-12-29
+
+Evidence labels: **verified** means checked against a primary or near-primary source during project setup; **measured-report** means a credible hardware measurement exists but has not yet been reproduced here; **inference** means a reasoned engineering conclusion; **unverified** means still needs validation.
+
+## D1. Native Windows C++20 first
+
+**Decision:** Implement GlassDesk as native Windows C++20 with Win32, DXGI, Direct3D 11, CMake, and MSVC.
+
+**Evidence:** Inference. The critical dependencies are Windows-specific low-level APIs: DXGI output ownership, Desktop Duplication, swapchain presentation, HID, monitor topology, and IddCx virtual displays.
+
+**Rejected alternatives:** Electron/.NET for the compositor because they add runtime overhead and complicate exact GPU/presentation control; Rust is promising but would slow initial Win32/DXGI/WinRT integration.
+
+**Confidence:** High.
+
+**Next validation:** Build the probe and rendering harness on the ONEXPLAYER X1 Pro.
+
+## D2. D3D11-first compositor
+
+**Decision:** Use D3D11 for the first compositor, behind an interface that can later admit a D3D12 transfer/render backend.
+
+**Evidence:** Verified Microsoft DXGI documentation: presentation latency is primarily controlled by flip-model swapchains, waitable frame latency objects, DWM/direct-flip behavior, and present timing rather than by choosing D3D12 over D3D11. D3D12 is useful later for explicit cross-adapter synchronization, but the initial compositor is simple textured-quad rendering.
+
+**Rejected alternative:** D3D12-first because it adds complexity before measurement proves a need.
+
+**Confidence:** High for MVP; medium for final architecture.
+
+**Next validation:** Measure frame statistics and PresentMon behavior on the AMD-driven Air 2 Pro output.
+
+References:
+- https://learn.microsoft.com/windows/win32/direct3ddxgi/for-best-performance--use-dxgi-flip-model
+- https://learn.microsoft.com/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-setmaximumframelatency
+
+## D3. Presentation path
+
+**Decision:** Create the render device and swapchain on the DXGI adapter that owns the Air 2 Pro output. Use `DXGI_SWAP_EFFECT_FLIP_DISCARD`, `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, and frame latency 1. Add optional tearing mode only where supported. Measure whether independent flip engages.
+
+**Evidence:** Verified Microsoft flip-model documentation. Adapter-output matching is required to avoid cross-GPU copies; inference strongly supported by DXGI adapter/output ownership.
+
+**Rejected alternative:** Selecting the GPU with the largest VRAM. On the target machine that chooses the NVIDIA GPU even though the glasses are driven by AMD.
+
+**Confidence:** High.
+
+**Next validation:** Prototype a 120 Hz test-pattern present loop and inspect PresentMon hardware/direct-flip mode.
+
+## D4. Capture path
+
+**Decision:** Use DXGI Desktop Duplication as the default monitor-capture backend, one duplication object per output on the output-owning adapter. Use dirty/move rectangles. Architect a capture abstraction so Windows Graphics Capture can be added as a measured fallback or per-window source.
+
+**Evidence:** Verified Microsoft Desktop Duplication documentation: it returns desktop images as DXGI surfaces and exposes dirty/move rectangles. The Win32CaptureSample maintainer notes WGC has advantages for per-window capture and multi-adapter mediation but lacks dirty-region reporting. For mostly static productivity content, dirty rects are expected to reduce GPU and power work substantially.
+
+**Rejected alternatives:** GDI `BitBlt` production capture because it forces CPU copies and scales poorly; WGC-only because it lacks dirty-region reporting and adds WinRT/DispatcherQueue complexity.
+
+**Confidence:** Medium-high.
+
+**Next validation:** On the target machine, compare DD and WGC frame pacing, GPU cost, cross-GPU behavior, and idle power for the same monitor topology.
+
+References:
+- https://learn.microsoft.com/windows/win32/direct3ddxgi/desktop-dup-api
+- https://github.com/robmikh/Win32CaptureSample/issues/48
+- https://github.com/robmikh/Win32CaptureSample/issues/24
+
+## D5. Raw IMU fusion first
+
+**Decision:** Read the Air 2 Pro's raw IMU stream directly and implement host-side fusion. Start with Madgwick or Mahony using gyro+accelerometer. Treat magnetometer yaw assist as optional later.
+
+**Evidence:** Verified ar-drivers-rs reads raw gyro/accelerometer reports and applies calibration/bias. Halone reports Air 2 Pro raw IMU support at roughly 994 Hz; another measured report saw roughly 1067 Hz. Exact behavior on this unit must be measured.
+
+**Rejected alternatives:** Relying on AirAPI as a black box because it is older, harder to optimize, and less transparent; relying on magnetometer first because magnetic disturbances near eyewear electronics are expected.
+
+**Confidence:** High for raw-fusion-first; medium for exact filter tuning.
+
+**Next validation:** `glassdesk-probe --imu` must measure report rate, gaps, axis scale, noise, and bias on the user's Air 2 Pro.
+
+References:
+- https://halone.dev/hardware/xreal-hid
+- https://halone.dev/hardware/
+- https://github.com/badicsalex/ar-drivers-rs
+
+## D6. XREAL HID implementation details
+
+**Decision:** Implement the XREAL protocol directly over HIDAPI. On Windows, prepend report ID `0x00` to writes. Use IMU interface 3 and MCU interface 4 for Air 2 Pro. Use the documented stop/calibration/start sequence.
+
+**Evidence:** Verified: ar-drivers-rs PR #26 fixed Windows HID writes by adding the leading report ID byte. Halone documents interface numbers, packet heads, CRC32, command sequence, and reply status byte behavior.
+
+**Rejected alternative:** Directly copying AirAPI behavior without validating Windows-specific HID details.
+
+**Confidence:** High.
+
+**Next validation:** Probe must read glass ID/display mode and receive IMU samples on the user's device.
+
+References:
+- https://github.com/badicsalex/ar-drivers-rs/pull/26
+- https://halone.dev/hardware/xreal-hid
+
+## D7. Virtual display strategy
+
+**Decision:** Implement a `VirtualDisplayBackend` abstraction. Primary backend: external signed VirtualDrivers Virtual-Display-Driver. Do not embed or fork a driver initially. Validate count reconciliation, GPU pinning, and orphan cleanup before committing to multi-monitor UX.
+
+**Evidence:** Verified: VirtualDrivers Virtual-Display-Driver is MIT licensed, publishes signed x64/ARM64 driver packages, supports Windows 10/11, dynamic display count/configuration, and GPU selection. Its named-pipe interface is coarse and count-based, so local reconciliation and topology reassertion are required.
+
+**Rejected alternatives:** Parsec VDD as a dependency because it is closed-source/licensed for Parsec use; test-signed drivers because requiring test mode is unacceptable; writing/signing a custom IddCx driver first because signing cost and maintenance are premature.
+
+**Confidence:** Medium-high.
+
+**Next validation:** Install/evaluate VDD explicitly, then test 1–3 monitor creation, crash cleanup, GPU adapter selection, and capture behavior on build 26300.
+
+References:
+- https://github.com/VirtualDrivers/Virtual-Display-Driver
+- https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/24.12.24
+
+## D8. Product UX constraint
+
+**Decision:** Optimize for a few large readable panels, not many small windows. Use dark backgrounds, curved-wall placement, and screen shrink presets around 80–90%.
+
+**Evidence:** Verified hardware constraint/inference: Air 2 Pro has a 46-degree FOV and edge blur; user experience reports consistently emphasize text readability limits.
+
+**Rejected alternative:** Marketing-style six-monitor dense layouts as the default.
+
+**Confidence:** High.
+
+**Next validation:** Real-use text readability test at multiple scale/distance/curvature settings.
+
+## D9. Red-team corrections before Phase 0
+
+**Decision:** Proceed with Phase 0 after tightening the probe safety and measurement contract.
+
+**Red-team corrections adopted:**
+
+1. Starting/stopping IMU streaming is a state-changing command and must require an explicit streaming mode rather than happening during passive enumeration.
+2. HID interface numbers are strong hints, not proof; the probe must log interface number, usage page/usage, device path, and report metadata before selecting IMU/MCU endpoints.
+3. The probe must enumerate the actual refresh modes exposed by the Air 2 Pro output before Phase 1 commits to 120 Hz.
+4. Cross-adapter sharing must be measured in Phase 1 instead of being deferred to Phase 5.
+5. Stationary yaw drift must have a measurable target: under 1 degree per minute after bias settling for MVP, under 0.3 degree per minute optimized.
+6. "Idle capture" means no cursor movement, no content change, and no occlusion/mode change; head movement still requires rendering.
+
+**Verdict:** GO for implementing Phase 0. The corrections change probe requirements, not the overall architecture.
+
+**Confidence:** High.
+
+## D10. Phase 0 hardware validation outcome
+
+**Decision:** Proceed to the presentation harness using the validated hardware assumptions.
+
+**Measured on the target machine:**
+
+- XREAL Air 2 Pro HID interfaces 3 and 4 are present and openable.
+- Windows HID writes work with the leading zero report-ID byte.
+- Read-only MCU display-mode and glass-ID queries succeed.
+- Air 2 Pro output is identified by EDID `MRG3135` on the AMD Radeon 890M adapter.
+- The output exposes 1920x1080 at 60/90/120 Hz through normal display modes.
+- IMU streaming reaches 999.787 host-observed Hz with zero gaps over 3 ms during the 5-second test.
+- Factory calibration retrieval succeeds and includes IMU/display/distortion sections.
+
+**Implication:** The riskiest protocol and GPU-topology assumptions are no longer theoretical. The next risk is presentation behavior: direct-flip/independent-flip, waitable swapchain pacing, and cross-adapter sharing.
+
+**Confidence:** High for this machine and firmware; medium for other Air 2 Pro units.

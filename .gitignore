@@ -1,0 +1,14 @@
+build/
+out/
+*.user
+*.suo
+*.log
+.vs/
+.vscode/
+__pycache__/
+.DS_Store
+Thumbs.db
+
+# Devin working notes are local research scratch space. Reusable agent skills and
+# profiles may be committed, but handoff transcripts should not be published by default.
+.devin/handoffs/
