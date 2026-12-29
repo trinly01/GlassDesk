@@ -39,6 +39,8 @@ public:
     ID3D11DeviceContext* context() const { return context_.Get(); }
     IDXGISwapChain2* swapChain() const { return swapChain_.Get(); }
     ID3D11RenderTargetView* backBufferRtv() const { return backBufferRtv_.Get(); }
+    // Debug: writes the current backbuffer as a BMP. Returns false on failure.
+    bool dumpBackbufferToFile(const char* path);
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
 
@@ -49,6 +51,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDXGISwapChain2> swapChain_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> backBufferTexture_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> backBufferRtv_;
     HANDLE frameLatencyWaitable_ = nullptr;
     uint32_t width_ = 0;

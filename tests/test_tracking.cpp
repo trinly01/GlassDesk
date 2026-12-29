@@ -1,0 +1,137 @@
+#include "tracking/gyro_bias.h"
+#include "tracking/madgwick.h"
+#include "tracking/view_orientation.h"
+
+#include <cmath>
+#include <cstdio>
+
+using namespace glassdesk;
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const char* expression, int line) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL line %d: %s\n", line, expression);
+        ++failures;
+    }
+}
+
+#define CHECK(condition) check((condition), #condition, __LINE__)
+
+constexpr float kDeg = 3.14159265f / 180.0f;
+constexpr float kDt = 0.001f;
+
+// Sensor frame: x right, y up, z backward.
+Vec3 accelFor(const Quat& pose) {
+    return pose.conjugate().rotate({0, 9.81f, 0});
+}
+
+float tiltErrorDeg(const MadgwickFilter& filter, const Vec3& accel) {
+    const Vec3 up = filter.orientation().conjugate().rotate({0, 0, 1});
+    return std::acos(std::fmin(1.0f, up.dot(accel.normalized()))) / kDeg;
+}
+
+void turn(MadgwickFilter& filter, Quat& pose, const Vec3& axis, float degrees) {
+    const Vec3 rate = axis * (degrees * kDeg);
+    for (int i = 0; i < 1000; ++i) {
+        pose = pose.integrateGyro(rate, kDt);
+        filter.update(rate, accelFor(pose), kDt);
+    }
+}
+
+Quat view(const MadgwickFilter& filter, const Quat& reference) {
+    return reference.conjugate() * renderFromFusion(filter.orientation());
+}
+
+bool near(const Quat& a, const Quat& b) {
+    const Quat d = a.conjugate() * b;
+    return 2.0f * std::acos(std::fmin(1.0f, std::fabs(d.w))) < 0.5f * kDeg;
+}
+
+void testGravitySeedAndDriftCorrection() {
+    const Vec3 accel{0, 9.81f, 0};
+    MadgwickFilter filter;
+    filter.update({}, accel, kDt);
+    CHECK(tiltErrorDeg(filter, accel) < 0.1f);
+    // A 0.3 deg/s tilt bias would reach 18 degrees in a minute uncorrected.
+    for (int i = 0; i < 60000; ++i) {
+        filter.update({0.3f * kDeg, 0, 0.3f * kDeg}, accel, kDt);
+    }
+    CHECK(tiltErrorDeg(filter, accel) < 1.5f);
+}
+
+void testRecoversFromWrongTilt() {
+    MadgwickFilter filter;
+    filter.update({}, {0, -9.81f, 0.5f}, kDt);
+    const Vec3 accel{0, 9.81f, 0};
+    for (int i = 0; i < 20000; ++i) {
+        filter.update({}, accel, kDt);
+    }
+    CHECK(tiltErrorDeg(filter, accel) < 1.0f);
+}
+
+void testViewAxes() {
+    struct Case { Vec3 sensorAxis; Vec3 viewAxis; };
+    // Turn right, look down, tilt right: sensor axis, then left-handed view axis.
+    const Case cases[] = {
+        {{0, -1, 0}, {0, 1, 0}},
+        {{-1, 0, 0}, {1, 0, 0}},
+        {{0, 0, -1}, {0, 0, -1}},
+    };
+    for (const Case& c : cases) {
+        MadgwickFilter filter;
+        Quat pose;
+        filter.update({}, accelFor(pose), kDt);
+        const Quat reference = recenterReference(renderFromFusion(filter.orientation()));
+        CHECK(near(view(filter, reference), Quat::identity()));
+        turn(filter, pose, c.sensorAxis, 30.0f);
+        CHECK(near(view(filter, reference), Quat::fromAxisAngle(c.viewAxis, 30.0f * kDeg)));
+        turn(filter, pose, c.sensorAxis, -30.0f);
+        CHECK(near(view(filter, reference), Quat::identity()));
+    }
+}
+
+void testRecenterCentersAndStaysLevel() {
+    MadgwickFilter filter;
+    Quat pose;
+    filter.update({}, accelFor(pose), kDt);
+    turn(filter, pose, {0, -1, 0}, 50.0f);
+    turn(filter, pose, {-1, 0, 0}, 20.0f);
+    turn(filter, pose, {0, 0, -1}, 10.0f);
+    const Quat reference = recenterReference(renderFromFusion(filter.orientation()));
+    const Quat v = view(filter, reference);
+    CHECK(v.rotate({0, 0, 1}).z > 0.9999f);
+    CHECK(near(v, Quat::fromAxisAngle({0, 0, -1}, 10.0f * kDeg)));
+}
+
+void testBiasLearning() {
+    const Vec3 bias{0.3f * kDeg, -0.4f * kDeg, 0.2f * kDeg};
+    GyroBiasEstimator rest;
+    for (int i = 0; i < 10000; ++i) {
+        rest.correct(bias + Vec3{0.2f * kDeg * (i % 2 ? 1.0f : -1.0f), 0, 0}, kDt);
+    }
+    CHECK((rest.bias() - bias).length() < 0.02f * kDeg);
+
+    // A slow real turn with normal head tremor must not be cancelled.
+    GyroBiasEstimator worn;
+    for (int i = 0; i < 10000; ++i) {
+        worn.correct({0, 0.5f * kDeg + 1.0f * kDeg * std::sin(i * 0.03f), 0}, kDt);
+    }
+    CHECK(worn.bias().length() < 0.15f * kDeg);
+}
+
+} // namespace
+
+int main() {
+    testGravitySeedAndDriftCorrection();
+    testRecoversFromWrongTilt();
+    testViewAxes();
+    testRecenterCentersAndStaysLevel();
+    testBiasLearning();
+    if (failures == 0) {
+        std::puts("tracking tests passed");
+    }
+    return failures == 0 ? 0 : 1;
+}

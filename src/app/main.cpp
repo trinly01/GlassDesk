@@ -10,6 +10,7 @@
 #include "render/d3d11_backend.h"
 #include "render/scene_renderer.h"
 #include "tracking/imu_tracker.h"
+#include "tracking/view_orientation.h"
 
 #include <algorithm>
 #include <atomic>
@@ -30,14 +31,6 @@ namespace {
 using namespace glassdesk;
 
 std::atomic_bool g_consoleCloseRequested = false;
-// Per-axis response inversion, calibrated empirically on the Air 2 Pro:
-// yaw and pitch responses are inverted relative to the raw fusion output,
-// roll is not. Inverting exactly two axes is a proper 180-degree rotation
-// correction, so the net transform is rigid (no mirror inconsistency).
-// Keys 1/2/3 toggle these at runtime; the state persists to the config file.
-std::atomic_bool flipYaw{true};
-std::atomic_bool flipPitch{true};
-std::atomic_bool flipRoll{false};
 
 // The IMU stream is a device state change that must be reliably stopped even
 // when the console window is closed or the user presses Ctrl+C.
@@ -81,7 +74,12 @@ void printUsage() {
         L"  --predict-ms N          motion-to-photon prediction horizon (default 8)\n"
         L"  --help                  show this help\n"
         L"\n"
-        L"Keys while running: R = recenter, Escape = quit\n";
+        L"Hotkeys (work from any app):\n"
+        L"  Ctrl+Alt+R    recenter\n"
+        L"  Ctrl+Alt+Q    quit\n"
+        L"  Ctrl+Alt+F    rotate the captured image\n"
+        L"  Ctrl+Alt+P    dump the captured texture\n"
+        L"  Ctrl+Alt+F9   start/stop frame recording\n";
 }
 
 bool parseOptions(int argc, wchar_t* argv[], Options& options) {
@@ -459,34 +457,23 @@ int wmain(int argc, wchar_t* argv[]) {
     const int64_t frequency = qpcFrequency();
     const int64_t startTime = qpcNow();
     bool recenterLatch = false;
-    bool escapeLatch = false;
-    bool digitLatch[8] = {};
     bool fLatch = false;
     bool pLatch = false;
+    bool f9Latch = false;
+    bool recording = false;
+    int recordIndex = 0;
+    int frameCounter = 0;
     int uvFlipMode = 0;
     bool uvModeInitialized = false;
 
-    // Calibration state persists across runs so the user tunes once.
-    auto saveConfig = [&]() {
-        if (FILE* cfg = std::fopen("glassdesk-config.txt", "w")) {
-            std::fprintf(cfg, "uvMode=%d\nflipYaw=%d\nflipPitch=%d\nflipRoll=%d\n",
-                uvFlipMode,
-                flipYaw.load() ? 1 : 0,
-                flipPitch.load() ? 1 : 0,
-                flipRoll.load() ? 1 : 0);
-            std::fclose(cfg);
-        }
-    };
+    // The image rotation is saved only when the user overrides what DXGI reports.
     if (FILE* cfg = std::fopen("glassdesk-config.txt", "r")) {
-        int uv = 0, fy = 0, fp = 0, fr = 0;
-        if (std::fscanf(cfg, "uvMode=%d\nflipYaw=%d\nflipPitch=%d\nflipRoll=%d",
-                        &uv, &fy, &fp, &fr) == 4) {
-            uvFlipMode = uv;
-            uvModeInitialized = true;  // user calibration beats the DXGI guess
-            flipYaw.store(fy != 0);
-            flipPitch.store(fp != 0);
-            flipRoll.store(fr != 0);
-            std::printf("loaded calibration: uv=%d yaw=%d pitch=%d roll=%d\n", uv, fy, fp, fr);
+        int rotation = 0;
+        if (std::fscanf(cfg, "rotationOverride=%d", &rotation) == 1 &&
+            rotation >= 0 && rotation < 4) {
+            uvFlipMode = rotation;
+            uvModeInitialized = true;
+            std::printf("loaded image rotation override: %d\n", rotation);
         }
         std::fclose(cfg);
     }
@@ -504,7 +491,7 @@ int wmain(int argc, wchar_t* argv[]) {
     GetWindowRect(app.hwnd, &actualRect);
     std::wcout << L"Window rect: (" << actualRect.left << L"," << actualRect.top
                << L")-(" << actualRect.right << L"," << actualRect.bottom << L")\n";
-    std::wcout << L"Rendering. R = recenter, Escape = quit.\n";
+    std::wcout << L"Rendering. Ctrl+Alt+R = recenter, Ctrl+Alt+Q = quit.\n";
 
     while (!app.quitRequested && !g_consoleCloseRequested.load(std::memory_order_relaxed)) {
         MSG message{};
@@ -513,47 +500,42 @@ int wmain(int argc, wchar_t* argv[]) {
             DispatchMessageW(&message);
         }
 
-        // Global key state so input works regardless of focus.
-        const bool rDown = (GetAsyncKeyState('R') & 0x8000) != 0;
-        const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-        struct AxisToggle { int key; const char* name; };
-        const AxisToggle toggles[] = {
-            {'1', "yaw"},
-            {'2', "pitch"},
-            {'3', "roll"},
-        };
-        std::atomic_bool* const flipFlags[] = {&flipYaw, &flipPitch, &flipRoll};
-        for (int ti = 0; ti < 3; ++ti) {
-            const bool keyDown = (GetAsyncKeyState(toggles[ti].key) & 0x8000) != 0;
-            if (keyDown && !digitLatch[ti]) {
-                const bool now = !flipFlags[ti]->load(std::memory_order_relaxed);
-                flipFlags[ti]->store(now, std::memory_order_relaxed);
-                saveConfig();
-                haveRecenter = false;  // re-center automatically on toggle
-                std::printf("%s inversion %s\n", toggles[ti].name, now ? "ON" : "off");
-            }
-            digitLatch[ti] = keyDown;
-        }
-        const bool fDown = (GetAsyncKeyState('F') & 0x8000) != 0;
+        // Global key state so input works regardless of focus. The modifiers
+        // keep ordinary typing in other apps from triggering these.
+        const auto isDown = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+        const bool modifiers = isDown(VK_CONTROL) && isDown(VK_MENU);
+        const bool rDown = modifiers && isDown('R');
+        const bool quitDown = modifiers && isDown('Q');
+        const bool fDown = modifiers && isDown('F');
         if (fDown && !fLatch) {
             uvFlipMode = (uvFlipMode + 1) % 4;
             uvModeInitialized = true;
-            saveConfig();
+            if (FILE* cfg = std::fopen("glassdesk-config.txt", "w")) {
+                std::fprintf(cfg, "rotationOverride=%d\n", uvFlipMode);
+                std::fclose(cfg);
+            }
             std::printf("uv flip mode %d\n", uvFlipMode);
         }
         fLatch = fDown;
-        const bool pDown = (GetAsyncKeyState('P') & 0x8000) != 0;
+        const bool pDown = modifiers && isDown('P');
         if (pDown && !pLatch && capturing) {
             if (duplication.dumpTextureToFile("capture-dump.bmp")) {
                 std::printf("capture texture dumped\n");
             }
         }
         pLatch = pDown;
+        const bool f9Down = modifiers && isDown(VK_F9);
+        if (f9Down && !f9Latch) {
+            CreateDirectoryW(L"frames", nullptr);
+            recording = !recording;
+            recordIndex = 0;
+            std::printf("frame recording %s\n", recording ? "ON" : "off");
+        }
+        f9Latch = f9Down;
 
-        if (escDown && !escapeLatch) {
+        if (quitDown) {
             break;
         }
-        escapeLatch = escDown;
 
         if (!target.waitFrameLatency(500)) {
             continue;
@@ -563,6 +545,7 @@ int wmain(int argc, wchar_t* argv[]) {
         const double timeSeconds = static_cast<double>(now - startTime) / frequency;
 
         Quat cameraOrientation = Quat::identity();
+        Quat fusedOrientation = Quat::identity();
         if (tracking) {
             const int64_t predictTicks =
                 now + static_cast<int64_t>(options.predictMs * frequency / 1000.0f);
@@ -576,39 +559,13 @@ int wmain(int argc, wchar_t* argv[]) {
                 const Quat fused = sample.orientation.integrateGyro(
                     sample.gyroRadPerSec, static_cast<float>(extrapolateSec));
 
-                // The fusion quaternion passes through unconverted. Offline
-                // screen-space simulation through the real view-matrix math
-                // (replaying cued motion captures) shows correct dominant
-                // response on all axes with the identity mapping: full
-                // recentering absorbs the static frame difference, and every
-                // permutation/inversion we tried only added error.
-                const Quat renderOrientation = fused.normalized();
-
-                // Full recentering in the render frame. This is correct here
-                // because the axis-angle conversion removes the fusion-frame
-                // artifacts: upright render-frame orientation is near-identity,
-                // so the recenter conjugation only involves small angles and
-                // does not scramble the response axes.
-                if (!haveRecenter) {
-                    recenterInverse = renderOrientation.conjugate();
+                fusedOrientation = fused;
+                const Quat renderOrientation = renderFromFusion(fused);
+                if (!haveRecenter || (rDown && !recenterLatch)) {
+                    recenterInverse = recenterReference(renderOrientation).conjugate();
                     haveRecenter = true;
                 }
-                if (rDown && !recenterLatch) {
-                    recenterInverse = renderOrientation.conjugate();
-                }
                 cameraOrientation = (recenterInverse * renderOrientation).normalized();
-                // Exact per-axis response inversion (validated numerically:
-                // negating one vector component mirrors rotation about that
-                // axis while preserving the others).
-                if (flipYaw.load(std::memory_order_relaxed)) {
-                    cameraOrientation.y = -cameraOrientation.y;
-                }
-                if (flipPitch.load(std::memory_order_relaxed)) {
-                    cameraOrientation.x = -cameraOrientation.x;
-                }
-                if (flipRoll.load(std::memory_order_relaxed)) {
-                    cameraOrientation.z = -cameraOrientation.z;
-                }
             }
         }
         recenterLatch = rDown;
@@ -650,6 +607,23 @@ int wmain(int argc, wchar_t* argv[]) {
                 options.verticalFovDeg * 3.14159265f / 180.0f,
                 static_cast<float>(timeSeconds),
                 panels);
+            // Record before present: after the flip the backbuffer contents
+            // are no longer owned by the application.
+            if (recording && (frameCounter++ % 8) == 0 && recordIndex < 240) {
+                char path[64];
+                std::snprintf(path, sizeof(path), "frames/frame%04d.bmp", recordIndex);
+                target.dumpBackbufferToFile(path);
+                if (FILE* lf = std::fopen("frames/orientations.csv", recordIndex == 0 ? "w" : "a")) {
+                    std::fprintf(lf, "%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
+                        recordIndex, timeSeconds,
+                        cameraOrientation.w, cameraOrientation.x,
+                        cameraOrientation.y, cameraOrientation.z,
+                        fusedOrientation.w, fusedOrientation.x,
+                        fusedOrientation.y, fusedOrientation.z);
+                    std::fclose(lf);
+                }
+                ++recordIndex;
+            }
             target.present();
         } catch (const std::exception& error) {
             std::cerr << "render failure: " << error.what() << "\n";

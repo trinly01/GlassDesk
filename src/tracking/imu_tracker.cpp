@@ -2,6 +2,7 @@
 
 #include "core/protocol.h"
 #include "hid/xreal_device.h"
+#include "tracking/gyro_bias.h"
 #include "tracking/madgwick.h"
 
 #include <algorithm>
@@ -15,11 +16,6 @@ namespace glassdesk {
 namespace {
 
 constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
-// Residual output below this magnitude while the glasses are still is treated
-// as bias error and slowly corrected. ~0.7 degrees/second.
-constexpr float kStillnessGyroRadPerSec = 0.012f;
-// Time constant in seconds for adaptive bias convergence while still.
-constexpr float kBiasLearnSeconds = 4.0f;
 
 int64_t qpcNow() {
     LARGE_INTEGER value{};
@@ -136,6 +132,7 @@ void ImuTracker::threadMain() {
         running_.store(true, std::memory_order_release);
 
         MadgwickFilter fusion(0.5f);
+        GyroBiasEstimator biasEstimator(biasCorrection);
         uint64_t previousDeviceNs = 0;
         bool havePrevious = false;
         std::vector<uint8_t> report;
@@ -180,26 +177,14 @@ void ImuTracker::threadMain() {
                 -sample.gyroScaled[0] * kDegToRad,
                 sample.gyroScaled[2] * kDegToRad,
                 sample.gyroScaled[1] * kDegToRad};
-            const Vec3 gyro = gyroBase - biasCorrection;
-
-            // Adaptive bias: while output is nearly zero the glasses are still,
-            // so any residual mean is bias error. Converges slowly and only
-            // during stillness, so it cannot fight real motion.
-            if (gyro.length() < kStillnessGyroRadPerSec) {
-                const float alpha = std::clamp(dt / kBiasLearnSeconds, 0.0f, 0.01f);
-                biasCorrection = biasCorrection + gyro * alpha;
-            }
+            const Vec3 gyro = biasEstimator.correct(gyroBase, dt);
 
             Vec3 accel{
                 -sample.accelScaled[0] * 9.81f,
                 sample.accelScaled[2] * 9.81f,
                 sample.accelScaled[1] * 9.81f};
 
-            if (accel.length() > 1e-3f) {
-                fusion.update(gyro, accel, dt);
-            } else {
-                fusion.integrateOnly(gyro, dt);
-            }
+            fusion.update(gyro, accel, dt);
 
             OrientationSample out;
             out.qpcTicks = hostTicks;

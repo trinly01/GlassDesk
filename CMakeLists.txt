@@ -59,7 +59,11 @@ target_link_libraries(glassdesk-imudump PRIVATE glassdesk-render)
 add_executable(glassdesk-tests tests/test_protocol.cpp)
 target_link_libraries(glassdesk-tests PRIVATE glassdesk-core)
 
+add_executable(glassdesk-tracking-tests tests/test_tracking.cpp)
+target_link_libraries(glassdesk-tracking-tests PRIVATE glassdesk-core)
+
 include(CTest)
 if(BUILD_TESTING)
     add_test(NAME protocol COMMAND glassdesk-tests)
+    add_test(NAME tracking COMMAND glassdesk-tracking-tests)
 endif()

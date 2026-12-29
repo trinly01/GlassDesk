@@ -1,6 +1,8 @@
 #include "render/d3d11_backend.h"
 
 #include <stdexcept>
+#include <cstdio>
+#include <vector>
 #include <string>
 
 using Microsoft::WRL::ComPtr;
@@ -111,6 +113,7 @@ void D3D11PresentTarget::initialize(
 
     ComPtr<ID3D11Texture2D> backBuffer;
     checkHr(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer)), "GetBuffer(0)");
+    backBufferTexture_ = backBuffer;
     checkHr(
         device_->CreateRenderTargetView(backBuffer.Get(), nullptr, &backBufferRtv_),
         "CreateRenderTargetView");
@@ -164,6 +167,43 @@ ComPtr<IDXGIAdapter1> findAdapterForOutput(const std::wstring& outputDeviceName)
         }
     }
     return nullptr;
+}
+
+bool D3D11PresentTarget::dumpBackbufferToFile(const char* path) {
+    if (!backBufferTexture_) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    backBufferTexture_->GetDesc(&desc);
+    D3D11_TEXTURE2D_DESC stagingDesc = desc;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    stagingDesc.MiscFlags = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device_->CreateTexture2D(&stagingDesc, nullptr, &staging))) return false;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device_->GetImmediateContext(&context);
+    context->CopyResource(staging.Get(), backBufferTexture_.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    FILE* f = std::fopen(path, "wb");
+    if (f) {
+        const uint32_t rowBytes = desc.Width * 4;
+        const uint32_t imageSize = rowBytes * desc.Height;
+        auto w16 = [f](uint16_t v){ std::fwrite(&v,2,1,f); };
+        auto w32 = [f](uint32_t v){ std::fwrite(&v,4,1,f); };
+        std::fwrite("BM",1,2,f);
+        w32(54+imageSize); w32(0); w32(54); w32(40);
+        w32(desc.Width); w32(desc.Height); w16(1); w16(32);
+        w32(0); w32(imageSize); w32(2835); w32(2835); w32(0); w32(0);
+        std::vector<uint8_t> row(rowBytes);
+        for (int y = (int)desc.Height - 1; y >= 0; --y) {
+            memcpy(row.data(), (const uint8_t*)mapped.pData + (size_t)y * mapped.RowPitch, rowBytes);
+            std::fwrite(row.data(), 1, rowBytes, f);
+        }
+        std::fclose(f);
+    }
+    context->Unmap(staging.Get(), 0);
+    return f != nullptr;
 }
 
 } // namespace glassdesk
