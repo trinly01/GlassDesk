@@ -37,8 +37,14 @@ public:
     bool updateFrame();
 
     ID3D11ShaderResourceView* texture() const { return textureSrv_.Get(); }
+    // Debug: copies the persistent texture to CPU memory (BGRA rows). Returns
+    // false when no frame has been captured yet.
+    bool dumpTextureToFile(const char* path);
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
+    // DXGI rotation of the desktop image: 1=identity, 2=90, 3=180, 4=270.
+    // The texture data is in the panel-native unrotated orientation.
+    int rotation() const { return rotation_; }
     bool active() const { return duplication_ != nullptr; }
 
     uint64_t framesCaptured() const { return framesCaptured_; }
@@ -60,6 +66,7 @@ private:
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    int rotation_ = 1;
     uint64_t framesCaptured_ = 0;
     uint64_t timeouts_ = 0;
     uint64_t accessLostCount_ = 0;

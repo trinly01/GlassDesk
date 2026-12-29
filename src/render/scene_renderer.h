@@ -20,6 +20,7 @@ struct SpatialPanel {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> texture;
     float opacity = 1.0f;
     bool useTexture = false;
+    int uvFlipMode = 0;  // 0 normal, 1 flipV, 2 flipU, 3 both
 };
 
 // Owns shaders/geometry and draws the spatial wall through a D3D11PresentTarget.

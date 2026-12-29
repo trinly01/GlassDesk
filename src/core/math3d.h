@@ -107,26 +107,31 @@ struct Mat4 {
         return r;
     }
 
+    // Row-vector rotation matrix: v' = v * M rotates v by q. This is the
+    // transpose of the column-vector convention, so the off-diagonal signs
+    // are mirrored compared to most textbook listings.
     static Mat4 fromQuaternion(const Quat& qin) {
         const Quat q = qin.normalized();
         Mat4 r = identity();
         r.m[0] = 1 - 2 * (q.y * q.y + q.z * q.z);
-        r.m[1] = 2 * (q.x * q.y - q.w * q.z);
-        r.m[2] = 2 * (q.x * q.z + q.w * q.y);
-        r.m[4] = 2 * (q.x * q.y + q.w * q.z);
+        r.m[1] = 2 * (q.x * q.y + q.w * q.z);
+        r.m[2] = 2 * (q.x * q.z - q.w * q.y);
+        r.m[4] = 2 * (q.x * q.y - q.w * q.z);
         r.m[5] = 1 - 2 * (q.x * q.x + q.z * q.z);
-        r.m[6] = 2 * (q.y * q.z - q.w * q.x);
-        r.m[8] = 2 * (q.x * q.z - q.w * q.y);
-        r.m[9] = 2 * (q.y * q.z + q.w * q.x);
+        r.m[6] = 2 * (q.y * q.z + q.w * q.x);
+        r.m[8] = 2 * (q.x * q.z + q.w * q.y);
+        r.m[9] = 2 * (q.y * q.z - q.w * q.x);
         r.m[10] = 1 - 2 * (q.x * q.x + q.y * q.y);
         return r;
     }
 
+    // Row-major, row-vector convention: v' = v * M, so the translation lives
+    // in the bottom row (indices 12-14), not the last column.
     static Mat4 translation(const Vec3& t) {
         Mat4 r = identity();
-        r.m[3] = t.x;
-        r.m[7] = t.y;
-        r.m[11] = t.z;
+        r.m[12] = t.x;
+        r.m[13] = t.y;
+        r.m[14] = t.z;
         return r;
     }
 

@@ -14,6 +14,7 @@ cbuffer FrameConstants : register(b0) {
     row_major float4x4 model;
     row_major float4x4 viewProj;
     float4 params; // x: time seconds, y: useTexture, z: opacity, w: panelAspect
+    float4 params2; // x: uv flip mode
 };
 
 struct VSInput {
@@ -73,7 +74,14 @@ float4 proceduralPattern(float2 uv, float timeSec) {
 
 float4 PSMain(PSInput input) : SV_Target {
     if (params.y > 0.5) {
-        float4 texel = panelTexture.Sample(panelSampler, input.uv);
+        float2 uv = input.uv;
+        // 90-degree rotation steps (handheld panels are often natively
+        // portrait, so DXGI duplication delivers rotated textures).
+        const int flipMode = (int)(params2.x + 0.5);
+        if (flipMode == 1) uv = float2(1.0 - uv.y, uv.x);
+        else if (flipMode == 2) uv = float2(1.0 - uv.x, 1.0 - uv.y);
+        else if (flipMode == 3) uv = float2(uv.y, 1.0 - uv.x);
+        float4 texel = panelTexture.Sample(panelSampler, uv);
         return float4(texel.rgb, texel.a * params.z);
     }
     return proceduralPattern(input.uv, params.x);
@@ -84,6 +92,7 @@ struct FrameConstants {
     Mat4 model;
     Mat4 viewProj;
     float params[4];
+    float params2[4];
 };
 
 void checkHr(HRESULT hr, const char* what) {
@@ -291,6 +300,7 @@ void SceneRenderer::render(
         constants.params[1] = panel.useTexture && panel.texture ? 1.0f : 0.0f;
         constants.params[2] = panel.opacity;
         constants.params[3] = panel.widthMeters / panel.heightMeters;
+        constants.params2[0] = static_cast<float>(panel.uvFlipMode);
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
         checkHr(

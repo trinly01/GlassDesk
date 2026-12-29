@@ -1,6 +1,8 @@
 #include "capture/desktop_duplication.h"
 
 #include <stdexcept>
+#include <cstdio>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -72,6 +74,7 @@ bool DesktopDuplication::createDuplication() {
     duplication_->GetDesc(&duplicationDesc);
     width_ = duplicationDesc.ModeDesc.Width;
     height_ = duplicationDesc.ModeDesc.Height;
+    rotation_ = static_cast<int>(duplicationDesc.Rotation);
     return width_ != 0 && height_ != 0;
 }
 
@@ -143,6 +146,61 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
 
     context_->CopyResource(texture_.Get(), frameTexture.Get());
     return true;
+}
+
+bool DesktopDuplication::dumpTextureToFile(const char* path) {
+    if (!texture_ || width_ == 0 || height_ == 0) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC stagingDesc{};
+    stagingDesc.Width = width_;
+    stagingDesc.Height = height_;
+    stagingDesc.MipLevels = 1;
+    stagingDesc.ArraySize = 1;
+    stagingDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    stagingDesc.SampleDesc.Count = 1;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device_->CreateTexture2D(&stagingDesc, nullptr, &staging))) {
+        return false;
+    }
+    context_->CopyResource(staging.Get(), texture_.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        return false;
+    }
+    // Write a simple BMP (32-bit BGRA, bottom-up rows).
+    FILE* f = std::fopen(path, "wb");
+    if (f) {
+        const uint32_t rowBytes = width_ * 4;
+        const uint32_t imageSize = rowBytes * height_;
+        const uint32_t fileSize = 54 + imageSize;
+        auto writeU16 = [f](uint16_t v) { std::fwrite(&v, 2, 1, f); };
+        auto writeU32 = [f](uint32_t v) { std::fwrite(&v, 4, 1, f); };
+        std::fwrite("BM", 1, 2, f);
+        writeU32(fileSize);
+        writeU32(0);
+        writeU32(54);
+        writeU32(40);
+        writeU32(width_);
+        writeU32(height_);
+        writeU16(1);
+        writeU16(32);
+        writeU32(0);
+        writeU32(imageSize);
+        writeU32(2835); writeU32(2835); writeU32(0); writeU32(0);
+        std::vector<uint8_t> row(rowBytes);
+        for (int y = (int)height_ - 1; y >= 0; --y) {
+            const uint8_t* src = (const uint8_t*)mapped.pData + (size_t)y * mapped.RowPitch;
+            memcpy(row.data(), src, rowBytes);
+            // BMP stores BGRX already in BGRA order, write as-is
+            std::fwrite(row.data(), 1, rowBytes, f);
+        }
+        std::fclose(f);
+    }
+    context_->Unmap(staging.Get(), 0);
+    return f != nullptr;
 }
 
 } // namespace glassdesk

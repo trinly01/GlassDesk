@@ -53,6 +53,9 @@ target_link_libraries(glassdesk-probe PRIVATE glassdesk-platform)
 add_executable(glassdesk src/app/main.cpp)
 target_link_libraries(glassdesk PRIVATE glassdesk-render)
 
+add_executable(glassdesk-imudump src/app/imu_dump.cpp)
+target_link_libraries(glassdesk-imudump PRIVATE glassdesk-render)
+
 add_executable(glassdesk-tests tests/test_protocol.cpp)
 target_link_libraries(glassdesk-tests PRIVATE glassdesk-core)
 
