@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <span>
+#include <stdexcept>
 
 #include <windows.h>
 
@@ -30,57 +32,31 @@ ImuTracker::~ImuTracker() {
 }
 
 bool ImuTracker::start(std::string& errorMessage) {
-    if (running_.load(std::memory_order_acquire)) {
-        errorMessage = "tracker already running";
-        return false;
-    }
-    stopRequested_.store(false, std::memory_order_release);
-    lastError_.clear();
     thread_ = std::thread(&ImuTracker::threadMain, this);
-
-    // Wait briefly for the thread to either start streaming or fail.
-    for (int attempt = 0; attempt < 100; ++attempt) {
-        if (running_.load(std::memory_order_acquire)) {
-            return true;
-        }
-        if (!lastError_.empty()) {
-            break;
-        }
-        if (!thread_.joinable()) {
-            break;
-        }
-        Sleep(20);
-    }
-
-    if (running_.load(std::memory_order_acquire)) {
+    // Every startup command has its own timeout, so this wait is bounded.
+    state_.wait(State::Starting);
+    if (isRunning()) {
         return true;
     }
-    if (thread_.joinable()) {
-        thread_.join();
-    }
-    errorMessage = lastError_.empty() ? "tracker failed to start" : lastError_;
+    thread_.join();
+    errorMessage = lastError_;
     return false;
 }
 
 void ImuTracker::stop() {
-    stopRequested_.store(true, std::memory_order_release);
+    stopRequested_.store(true, std::memory_order_relaxed);
     if (thread_.joinable()) {
         thread_.join();
     }
-    running_.store(false, std::memory_order_release);
 }
 
 TrackerStats ImuTracker::stats() const {
-    TrackerStats result;
-    result.sensorPackets = statSensor_.load(std::memory_order_relaxed);
-    result.otherPackets = statOther_.load(std::memory_order_relaxed);
-    result.readTimeouts = statTimeouts_.load(std::memory_order_relaxed);
-    result.parseFailures = statParseFailures_.load(std::memory_order_relaxed);
-    result.deviceTimestampGaps = statDeviceGaps_.load(std::memory_order_relaxed);
-    result.calibrationLoaded = calibrationLoaded_.load(std::memory_order_relaxed);
-    result.streamStopAcknowledged = stopAcked_.load(std::memory_order_relaxed);
-    result.lastError = lastError_;
-    return result;
+    return {
+        sensorPackets_.load(std::memory_order_relaxed),
+        readTimeouts_.load(std::memory_order_relaxed),
+        deviceTimestampGaps_.load(std::memory_order_relaxed),
+        calibrationLoaded_.load(std::memory_order_relaxed),
+        stopAcknowledged_.load(std::memory_order_relaxed)};
 }
 
 void ImuTracker::threadMain() {
@@ -88,8 +64,7 @@ void ImuTracker::threadMain() {
         const std::vector<HidDeviceInfo> devices = enumerateHidDevices();
         const XrealHidTopology topology = findXrealAir2Pro(devices);
         if (!topology.imu) {
-            lastError_ = "XREAL Air 2 Pro IMU interface not found";
-            return;
+            throw std::runtime_error("XREAL Air 2 Pro IMU interface not found");
         }
 
         XrealImuChannel channel(*topology.imu);
@@ -129,17 +104,22 @@ void ImuTracker::threadMain() {
                 500);
         }
 
-        running_.store(true, std::memory_order_release);
+        state_.store(State::Running, std::memory_order_release);
+        state_.notify_all();
+
+        // Stale samples feed directly into head-pose error, and each one takes
+        // microseconds to process.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
         MadgwickFilter fusion(0.5f);
         GyroBiasEstimator biasEstimator(biasCorrection);
         uint64_t previousDeviceNs = 0;
         bool havePrevious = false;
-        std::vector<uint8_t> report;
 
         while (!stopRequested_.load(std::memory_order_acquire)) {
-            if (!channel.readReport(report, 250)) {
-                statTimeouts_.fetch_add(1, std::memory_order_relaxed);
+            const std::span<const uint8_t> report = channel.readReport(250);
+            if (report.empty()) {
+                readTimeouts_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
 
@@ -148,10 +128,9 @@ void ImuTracker::threadMain() {
             ImuSensorSample sample;
             if (!parseImuSensorReport(report, sample)) {
                 // Command acknowledgements and other traffic are expected.
-                statOther_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            statSensor_.fetch_add(1, std::memory_order_relaxed);
+            sensorPackets_.fetch_add(1, std::memory_order_relaxed);
 
             // Device timestamps are nanoseconds; validated mean delta was
             // ~1,000,002 raw units per ~1 ms sample interval.
@@ -161,13 +140,13 @@ void ImuTracker::threadMain() {
                     const uint64_t delta = sample.timestampRaw - previousDeviceNs;
                     dt = static_cast<float>(delta) * 1e-9f;
                     if (delta < 500000 || delta > 2500000) {
-                        statDeviceGaps_.fetch_add(1, std::memory_order_relaxed);
+                        deviceTimestampGaps_.fetch_add(1, std::memory_order_relaxed);
                     }
-                } else {
-                    dt = 0.001f;
                 }
             }
-            dt = std::clamp(dt, 0.0001f, 0.01f);
+            // Long enough to integrate across a scheduling stall: clamping real
+            // elapsed time would leave a permanent heading error.
+            dt = std::clamp(dt, 0.0001f, 0.1f);
             previousDeviceNs = sample.timestampRaw;
             havePrevious = true;
 
@@ -188,10 +167,7 @@ void ImuTracker::threadMain() {
 
             OrientationSample out;
             out.qpcTicks = hostTicks;
-            const float accelLenForDiag = accel.length();
-            if (accelLenForDiag > 1e-6f) {
-                out.accelNorm = accel * (1.0f / accelLenForDiag);
-            }
+            out.accelNorm = accel.normalized();
             out.deviceNs = sample.timestampRaw;
             out.orientation = fusion.orientation();
             out.gyroRadPerSec = gyro;
@@ -206,16 +182,17 @@ void ImuTracker::threadMain() {
                 kImuCommandStreamControl,
                 std::span<const uint8_t>(&stopPayload, 1),
                 600);
-            stopAcked_.store(true, std::memory_order_relaxed);
+            stopAcknowledged_.store(true, std::memory_order_relaxed);
         } catch (...) {
-            stopAcked_.store(false, std::memory_order_relaxed);
+            // Reported through stats().
         }
     } catch (const std::exception& error) {
         lastError_ = error.what();
     } catch (...) {
         lastError_ = "unknown tracker failure";
     }
-    running_.store(false, std::memory_order_release);
+    state_.store(State::Stopped, std::memory_order_release);
+    state_.notify_all();
 }
 
 bool scanCalibrationVector(

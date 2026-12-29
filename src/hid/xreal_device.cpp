@@ -24,14 +24,10 @@ void writePayload64WithReportId(
     device.writeReport(report);
 }
 
-std::vector<uint8_t> normalizeReport(const uint8_t* data, size_t size) {
-    std::vector<uint8_t> report(data, data + size);
-    // Some Windows HID stacks expose the unnumbered report ID as a leading zero;
-    // others do not. Valid XREAL payloads start with 0xaa, 0xfd, or 0x01, never 0x00.
-    if (!report.empty() && report[0] == 0x00) {
-        report.erase(report.begin());
-    }
-    return report;
+// Some Windows HID stacks expose the unnumbered report ID as a leading zero;
+// others do not. Valid XREAL payloads start with 0xaa, 0xfd, or 0x01, never 0x00.
+std::span<const uint8_t> normalizeReport(std::span<const uint8_t> report) {
+    return !report.empty() && report[0] == 0x00 ? report.subspan(1) : report;
 }
 
 [[noreturn]] void throwTimeout(const char* what) {
@@ -80,7 +76,7 @@ McuPacket XrealMcuChannel::runCommand(
         if (!device_.readReport(raw, bytesRead, static_cast<uint32_t>(remaining.count()))) {
             break;
         }
-        const std::vector<uint8_t> report = normalizeReport(raw.data(), bytesRead);
+        const std::span<const uint8_t> report = normalizeReport(std::span(raw).first(bytesRead));
         McuPacket packet;
         if (parseMcuPacket(report, packet) && packet.command == command) {
             return packet;
@@ -94,7 +90,9 @@ McuPacket XrealMcuChannel::runCommand(
 }
 
 XrealImuChannel::XrealImuChannel(const HidDeviceInfo& info)
-    : info_(info), device_(HidDevice::open(info.path)) {}
+    : info_(info),
+      device_(HidDevice::open(info.path)),
+      reportBuffer_(std::max<size_t>(info.inputReportByteLength, kXrealHidPayloadSize)) {}
 
 void XrealImuChannel::writePayload64(
     const std::array<uint8_t, kXrealHidPayloadSize>& payload) {
@@ -120,7 +118,7 @@ ImuCommandPacket XrealImuChannel::runCommand(
         if (!device_.readReport(raw, bytesRead, static_cast<uint32_t>(remaining.count()))) {
             break;
         }
-        const std::vector<uint8_t> report = normalizeReport(raw.data(), bytesRead);
+        const std::span<const uint8_t> report = normalizeReport(std::span(raw).first(bytesRead));
         ImuCommandPacket packet;
         if (parseImuCommandPacket(report, packet) && packet.command == command) {
             return packet;
@@ -170,15 +168,12 @@ std::vector<uint8_t> XrealImuChannel::readCalibrationBlob(uint32_t timeoutMs) {
     return calibration;
 }
 
-bool XrealImuChannel::readReport(std::vector<uint8_t>& report, uint32_t timeoutMs) {
-    const size_t inputSize = std::max<size_t>(info_.inputReportByteLength, kXrealHidPayloadSize);
-    std::vector<uint8_t> raw(inputSize, 0);
+std::span<const uint8_t> XrealImuChannel::readReport(uint32_t timeoutMs) {
     size_t bytesRead = 0;
-    if (!device_.readReport(raw, bytesRead, timeoutMs)) {
-        return false;
+    if (!device_.readReport(reportBuffer_, bytesRead, timeoutMs)) {
+        return {};
     }
-    report = normalizeReport(raw.data(), bytesRead);
-    return true;
+    return normalizeReport(std::span(reportBuffer_).first(bytesRead));
 }
 
 } // namespace glassdesk

@@ -412,8 +412,8 @@ void streamImu(const glassdesk::XrealHidTopology& xreal, const Options& options)
     glassdesk::ImuSensorSample lastSample{};
 
     while (!g_stopRequested.load(std::memory_order_relaxed) && qpcNow() < deadline) {
-        std::vector<uint8_t> report;
-        if (!imu.readReport(report, 250)) {
+        const std::span<const uint8_t> report = imu.readReport(250);
+        if (report.empty()) {
             ++timeoutCount;
             continue;
         }

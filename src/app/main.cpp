@@ -2,7 +2,7 @@
 //
 // Creates a borderless window on the XREAL glasses output, renders the spatial
 // wall with a waitable flip-model swapchain on the output-owning adapter, and
-// late-latches fused head orientation on a dedicated IMU thread.
+// late-latches fused head orientation from a dedicated IMU thread.
 
 #include "capture/desktop_duplication.h"
 #include "core/math3d.h"
@@ -14,15 +14,14 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <optional>
+#include <stdexcept>
 #include <string>
-#include <thread>
-#include <vector>
 
 #include <windows.h>
 
@@ -30,32 +29,30 @@ namespace {
 
 using namespace glassdesk;
 
-std::atomic_bool g_consoleCloseRequested = false;
+std::atomic_bool g_quit = false;
+bool g_displayChanged = false;
 
 // The IMU stream is a device state change that must be reliably stopped even
 // when the console window is closed or the user presses Ctrl+C.
 BOOL WINAPI consoleControlHandler(DWORD controlType) {
-    switch (controlType) {
-    case CTRL_C_EVENT:
-    case CTRL_BREAK_EVENT:
-    case CTRL_CLOSE_EVENT:
-    case CTRL_LOGOFF_EVENT:
-    case CTRL_SHUTDOWN_EVENT:
-        g_consoleCloseRequested.store(true, std::memory_order_relaxed);
-        return TRUE;
-    default:
-        return FALSE;
+    g_quit = true;
+    if (controlType != CTRL_C_EVENT && controlType != CTRL_BREAK_EVENT) {
+        // Windows ends the process as soon as this returns, so give the main
+        // thread time to stop the stream and exit first.
+        Sleep(5000);
     }
+    return TRUE;
 }
 
 struct Options {
-    std::wstring outputName;      // empty: auto-detect XREAL output
-    std::wstring captureName;     // empty: auto-pick; L"none" disables capture
+    std::wstring outputName;   // empty: auto-detect XREAL output
+    std::wstring captureName;  // empty: auto-pick
+    bool noCapture = false;
     bool noTracking = false;
-    bool trackTest = false;
+    bool help = false;
     float verticalFovDeg = 23.5f;
     float predictMs = 8.0f;
-    bool help = false;
+    float latchMarginMs = 5.0f;
 };
 
 void printUsage() {
@@ -69,246 +66,409 @@ void printUsage() {
         L"  --capture \\\\.\\DISPLAY1  capture this output into the central panel\n"
         L"  --no-capture            procedural test panel instead of desktop capture\n"
         L"  --no-tracking           render without the IMU (static wall)\n"
-        L"  --track-test            console-only orientation validation, no window\n"
         L"  --fov-deg N             vertical field of view in degrees (default 23.5)\n"
-        L"  --predict-ms N          motion-to-photon prediction horizon (default 8)\n"
+        L"  --predict-ms N          extra prediction past the start of scanout (default 8)\n"
+        L"  --latch-margin-ms N     head-pose sampling time before vertical blank (default 5)\n"
         L"  --help                  show this help\n"
         L"\n"
         L"Hotkeys (work from any app):\n"
         L"  Ctrl+Alt+R    recenter\n"
         L"  Ctrl+Alt+Q    quit\n"
-        L"  Ctrl+Alt+F    rotate the captured image\n"
-        L"  Ctrl+Alt+P    dump the captured texture\n"
-        L"  Ctrl+Alt+F9   start/stop frame recording\n";
+        L"  Ctrl+Alt+F9   start/stop frame recording (diagnostics)\n";
 }
 
 bool parseOptions(int argc, wchar_t* argv[], Options& options) {
     for (int index = 1; index < argc; ++index) {
         const std::wstring arg = argv[index];
+        const wchar_t* value = index + 1 < argc ? argv[index + 1] : nullptr;
         if (arg == L"--help" || arg == L"-h" || arg == L"/?") {
             options.help = true;
-        } else if (arg == L"--output") {
-            if (++index >= argc) {
-                return false;
-            }
-            options.outputName = argv[index];
-        } else if (arg == L"--capture") {
-            if (++index >= argc) {
-                return false;
-            }
-            options.captureName = argv[index];
+            continue;
         } else if (arg == L"--no-capture") {
-            options.captureName = L"none";
+            options.noCapture = true;
+            continue;
         } else if (arg == L"--no-tracking") {
             options.noTracking = true;
-        } else if (arg == L"--track-test") {
-            options.trackTest = true;
+            continue;
+        } else if (value == nullptr) {
+            return false;
+        } else if (arg == L"--output") {
+            options.outputName = value;
+        } else if (arg == L"--capture") {
+            options.captureName = value;
         } else if (arg == L"--fov-deg") {
-            if (++index >= argc) {
-                return false;
-            }
-            options.verticalFovDeg = static_cast<float>(_wtof(argv[index]));
+            options.verticalFovDeg = static_cast<float>(_wtof(value));
         } else if (arg == L"--predict-ms") {
-            if (++index >= argc) {
-                return false;
-            }
-            options.predictMs = static_cast<float>(_wtof(argv[index]));
+            options.predictMs = static_cast<float>(_wtof(value));
+        } else if (arg == L"--latch-margin-ms") {
+            options.latchMarginMs = static_cast<float>(_wtof(value));
         } else {
             std::wcerr << L"Unknown option: " << arg << L"\n";
             return false;
         }
+        ++index;
     }
     return true;
 }
 
-// Finds the output whose monitor id looks like an XREAL Air-series EDID (MRG).
-std::optional<DxgiOutputInfo> findGlassesOutput(const DxgiTopology& topology) {
+template <typename Predicate>
+std::optional<DxgiOutputInfo> findOutput(const DxgiTopology& topology, Predicate matches) {
     for (const DxgiAdapterInfo& adapter : topology.adapters) {
         for (const DxgiOutputInfo& output : adapter.outputs) {
-            if (output.suspectedXrealAir && output.attachedToDesktop) {
-                return output;
-            }
-        }
-    }
-    for (const DxgiAdapterInfo& adapter : topology.adapters) {
-        for (const DxgiOutputInfo& output : adapter.outputs) {
-            if (output.attachedToDesktop &&
-                output.monitorDeviceId.find(L"MRG") != std::wstring::npos) {
+            if (output.attachedToDesktop && matches(adapter, output)) {
                 return output;
             }
         }
     }
     return std::nullopt;
 }
-
-std::optional<DxgiOutputInfo> findOutputByName(
-    const DxgiTopology& topology,
-    const std::wstring& deviceName) {
-    for (const DxgiAdapterInfo& adapter : topology.adapters) {
-        for (const DxgiOutputInfo& output : adapter.outputs) {
-            if (output.deviceName == deviceName) {
-                return output;
-            }
-        }
-    }
-    return std::nullopt;
-}
-
-struct AppWindow {
-    HWND hwnd = nullptr;
-    bool quitRequested = false;
-};
 
 LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    AppWindow* app = reinterpret_cast<AppWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (message) {
     case WM_CLOSE:
-    case WM_DESTROY:
-        if (app != nullptr) {
-            app->quitRequested = true;
-        }
+        g_quit = true;
+        return 0;
+    case WM_DISPLAYCHANGE:
+        g_displayChanged = true;
         return 0;
     default:
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 }
 
-bool createBorderlessWindow(
-    AppWindow& app,
-    int32_t left,
-    int32_t top,
-    uint32_t width,
-    uint32_t height) {
-    const wchar_t* className = L"GlassDeskWindow";
+HWND createBorderlessWindow(int32_t left, int32_t top, int width, int height) {
     WNDCLASSW wc{};
     wc.lpfnWndProc = windowProc;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = className;
+    wc.lpszClassName = L"GlassDeskWindow";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        return false;
+    RegisterClassW(&wc);
+    const HWND hwnd = CreateWindowExW(
+        WS_EX_NOACTIVATE | WS_EX_TOPMOST, wc.lpszClassName, L"GlassDesk", WS_POPUP,
+        left, top, width, height, nullptr, nullptr, wc.hInstance, nullptr);
+    if (hwnd == nullptr) {
+        throw std::runtime_error("failed to create the window");
     }
-
-    app.hwnd = CreateWindowExW(
-        WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-        className,
-        L"GlassDesk",
-        WS_POPUP,
-        left,
-        top,
-        static_cast<int>(width),
-        static_cast<int>(height),
-        nullptr,
-        nullptr,
-        wc.hInstance,
-        nullptr);
-    if (app.hwnd == nullptr) {
-        return false;
-    }
-    SetWindowLongPtrW(app.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
     // Explicit placement: never trust the create-time position on multimonitor
     // systems with mixed DPI scaling.
     SetWindowPos(
-        app.hwnd,
-        HWND_TOPMOST,
-        left,
-        top,
-        static_cast<int>(width),
-        static_cast<int>(height),
-        SWP_SHOWWINDOW);
-    ShowWindow(app.hwnd, SW_SHOW);
-    SetForegroundWindow(app.hwnd);
-    return true;
+        hwnd, HWND_TOPMOST, left, top, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    return hwnd;
 }
 
-int64_t qpcNow() {
-    LARGE_INTEGER value{};
-    QueryPerformanceCounter(&value);
-    return value.QuadPart;
+// Returns the refresh rate while the output is still where the window was
+// placed, or 0 once it has moved, been resized, or been unplugged.
+uint32_t refreshRateIfUnchanged(const DxgiOutputInfo& output, uint32_t width, uint32_t height) {
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    const bool unchanged =
+        EnumDisplaySettingsW(output.deviceName.c_str(), ENUM_CURRENT_SETTINGS, &mode) &&
+        mode.dmPosition.x == output.desktopLeft && mode.dmPosition.y == output.desktopTop &&
+        mode.dmPelsWidth == width && mode.dmPelsHeight == height;
+    return unchanged ? mode.dmDisplayFrequency : 0;
 }
 
-int64_t qpcFrequency() {
-    LARGE_INTEGER value{};
-    QueryPerformanceFrequency(&value);
-    return value.QuadPart;
-}
+enum Hotkey { kRecenter = 1, kQuit, kRecord };
 
-// Prints live orientation for axis validation. The user rotates the glasses
-// about one axis at a time; the dominant rotation axis reveals the fusion-frame
-// axis mapping empirically instead of guessing signs.
-int runTrackTest() {
-    ImuTracker tracker;
-    std::string error;
-    if (!tracker.start(error)) {
-        std::cerr << "tracker failed: " << error << "\n";
-        return 1;
-    }
-    std::cout << "Tracking started. Rotate the glasses slowly about one axis at a time.\n"
-                 "Press Ctrl+C to stop.\n";
-
-    OrientationSample first{};
-    bool haveFirst = false;
-    int diagnosticCounter = 0;
-    while (true) {
-        OrientationSample sample{};
-        if (tracker.buffer().latest(sample)) {
-            if (!haveFirst) {
-                first = sample;
-                haveFirst = true;
-                const TrackerStats ts = tracker.stats();
-                std::cout << "calibration loaded: " << (ts.calibrationLoaded ? "yes" : "no") << "\n";
-            }
-            if (++diagnosticCounter % 20 == 0) {
-                const Vec3& g = sample.gyroRadPerSec;
-                std::printf(
-                    "\ncalibrated gyro deg/s (%+.3f %+.3f %+.3f) accelNorm (%+.3f %+.3f %+.3f)\n",
-                    static_cast<double>(g.x * 57.2958f),
-                    static_cast<double>(g.y * 57.2958f),
-                    static_cast<double>(g.z * 57.2958f),
-                    static_cast<double>(sample.accelNorm.x),
-                    static_cast<double>(sample.accelNorm.y),
-                    static_cast<double>(sample.accelNorm.z));
-            }
-            // Euler decomposition of the fused orientation itself (ZYX intrinsic,
-            // fusion earth frame). Yaw is about fusion z, the gravity axis.
-            const Quat& q = sample.orientation;
-            const float sinp = 2.0f * (q.w * q.y - q.x * q.z);
-            float pitchDeg;
-            if (std::fabs(sinp) >= 1.0f) {
-                pitchDeg = sinp > 0 ? 90.0f : -90.0f;
-            } else {
-                pitchDeg = std::asin(sinp) * 57.29578f;
-            }
-            const float rollDeg = std::atan2(
-                2.0f * (q.w * q.x + q.y * q.z),
-                1.0f - 2.0f * (q.x * q.x + q.y * q.y)) * 57.29578f;
-            const float yawDeg = std::atan2(
-                2.0f * (q.w * q.z + q.x * q.y),
-                1.0f - 2.0f * (q.y * q.y + q.z * q.z)) * 57.29578f;
-            const Vec3& gv = sample.gyroRadPerSec;
-            std::fprintf(stderr,
-                "CSV %llu %.3f %.3f %.3f %.3f %.3f %.3f %.2f %.2f %.2f\n",
-                static_cast<unsigned long long>(sample.deviceNs / 1000000),
-                static_cast<double>(gv.x * 57.2958f),
-                static_cast<double>(gv.y * 57.2958f),
-                static_cast<double>(gv.z * 57.2958f),
-                static_cast<double>(sample.accelNorm.x),
-                static_cast<double>(sample.accelNorm.y),
-                static_cast<double>(sample.accelNorm.z),
-                static_cast<double>(yawDeg),
-                static_cast<double>(pitchDeg),
-                static_cast<double>(rollDeg));
-            std::fflush(stderr);
-            std::printf(
-                "\ryaw(z) %+7.2f  pitch(y) %+7.2f  roll(x) %+7.2f   ",
-                static_cast<double>(yawDeg),
-                static_cast<double>(pitchDeg),
-                static_cast<double>(rollDeg));
-            std::fflush(stdout);
+void registerHotkeys() {
+    const struct { Hotkey id; UINT key; } hotkeys[] = {
+        {kRecenter, 'R'}, {kQuit, 'Q'}, {kRecord, VK_F9}};
+    for (const auto& hotkey : hotkeys) {
+        if (!RegisterHotKey(
+                nullptr, hotkey.id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, hotkey.key)) {
+            std::cerr << "hotkey " << hotkey.id << " is already used by another app\n";
         }
-        Sleep(50);
     }
-    return 0;
+}
+
+// Writes every eighth frame and its orientation to frames/ for diagnostics.
+class FrameRecorder {
+public:
+    void toggle() {
+        recording_ = !recording_;
+        index_ = 0;
+        if (recording_) {
+            CreateDirectoryW(L"frames", nullptr);
+            log_.open("frames/orientations.csv");
+        } else {
+            log_.close();
+        }
+        std::cout << "frame recording " << (recording_ ? "on" : "off") << "\n";
+    }
+
+    bool recording() const { return recording_; }
+
+    // Call before presenting: the backbuffer is not readable afterwards.
+    void record(D3D11PresentTarget& target, double seconds, const Quat& camera, const Quat& fused) {
+        if (!recording_ || index_ >= kMaxFrames * kStride || index_++ % kStride != 0) {
+            return;
+        }
+        const int frame = (index_ - 1) / kStride;
+        char path[64];
+        std::snprintf(path, sizeof(path), "frames/frame%04d.bmp", frame);
+        target.dumpBackbufferToFile(path);
+        log_ << frame << ',' << seconds;
+        for (const Quat& q : {camera, fused}) {
+            log_ << ',' << q.w << ',' << q.x << ',' << q.y << ',' << q.z;
+        }
+        log_ << '\n';
+    }
+
+private:
+    static constexpr int kStride = 8;
+    static constexpr int kMaxFrames = 240;
+
+    std::ofstream log_;
+    bool recording_ = false;
+    int index_ = 0;
+};
+
+void run(const Options& options) {
+    const DxgiTopology topology = enumerateDxgiTopology();
+    const auto output = findOutput(topology, [&](const auto&, const DxgiOutputInfo& candidate) {
+        return options.outputName.empty() ? candidate.suspectedXrealAir
+                                          : candidate.deviceName == options.outputName;
+    });
+    if (!output) {
+        throw std::runtime_error("no attached glasses output found; use --output");
+    }
+    const uint32_t width = static_cast<uint32_t>(output->desktopRight - output->desktopLeft);
+    const uint32_t height = static_cast<uint32_t>(output->desktopBottom - output->desktopTop);
+
+    // Default to another output on the same adapter: for the target handheld
+    // that is the internal panel, and it avoids every cross-GPU copy.
+    std::optional<DxgiOutputInfo> captureOutput;
+    if (!options.noCapture) {
+        captureOutput = findOutput(
+            topology, [&](const DxgiAdapterInfo& adapter, const DxgiOutputInfo& candidate) {
+                if (!options.captureName.empty()) {
+                    return candidate.deviceName == options.captureName;
+                }
+                return candidate.deviceName != output->deviceName &&
+                    std::ranges::any_of(adapter.outputs, [&](const DxgiOutputInfo& sibling) {
+                        return sibling.deviceName == output->deviceName;
+                    });
+            });
+        if (!captureOutput) {
+            std::cerr << "no output to capture; showing the test pattern\n";
+        }
+    }
+
+    const Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter = findAdapterForOutput(output->deviceName);
+    if (!adapter) {
+        throw std::runtime_error("no DXGI adapter owns the glasses output");
+    }
+    const HWND hwnd = createBorderlessWindow(
+        output->desktopLeft, output->desktopTop, static_cast<int>(width), static_cast<int>(height));
+    registerHotkeys();
+
+    D3D11PresentTarget target;
+    target.initialize(adapter.Get(), hwnd, width, height);
+    target.setTiming(output->currentRefreshHz, options.latchMarginMs);
+    SceneRenderer renderer;
+    renderer.initialize(target.device());
+    std::wcout << L"Glasses: " << output->deviceName << L" " << width << L"x" << height << L" @ "
+               << output->currentRefreshHz << L" Hz\n";
+
+    ImuTracker tracker;
+    bool tracking = false;
+    if (!options.noTracking) {
+        std::string error;
+        tracking = tracker.start(error);
+        if (!tracking) {
+            std::cerr << "head tracking unavailable, continuing static: " << error << "\n";
+        }
+    }
+
+    DesktopDuplication duplication;
+    if (captureOutput) {
+        try {
+            duplication.initialize(target.device(), target.context(), captureOutput->deviceName);
+            std::wcout << L"Capturing " << captureOutput->deviceName << L"\n";
+        } catch (const std::exception& error) {
+            std::cerr << "capture unavailable, showing the test pattern: " << error.what() << "\n";
+            captureOutput.reset();
+        }
+    }
+
+    // Default productivity layout: one large central panel. Distances in meters.
+    SpatialPanel panels[1];
+    panels[0].center = {0.0f, 0.0f, 2.2f};
+    panels[0].widthMeters = 1.55f;
+    panels[0].heightMeters = 0.87f;
+
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    const double ticksPerSecond = static_cast<double>(frequency.QuadPart);
+    LARGE_INTEGER start{};
+    QueryPerformanceCounter(&start);
+    double statsStart = 0.0;
+    uint32_t statsFrames = 0;
+
+    FrameRecorder recorder;
+    Quat recenterInverse;
+    Quat lastCamera;
+    uint64_t lastCaptured = 0;
+    bool haveRendered = false;
+    bool recenter = true;
+    uint32_t idleSkips = 0;
+    std::cout << "Rendering. Ctrl+Alt+R = recenter, Ctrl+Alt+Q = quit." << std::endl;
+
+    // The loop needs little CPU time but must wake promptly before each vertical
+    // blank, even when other apps keep every core busy.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    // Converts the freshest fusion output into a render-frame view pose.
+    // `horizonSeconds` is how far beyond the sample time to predict.
+    const auto computeView = [](const OrientationSample& sample, float horizonSeconds) {
+        return renderFromFusion(sample.orientation.integrateGyro(
+            sample.gyroRadPerSec, horizonSeconds));
+    };
+
+    // Squared quaternion chord distance, sign-independent; 1.5e-7 is about
+    // 0.045 degrees of rotation, below visible jitter.
+    const auto chordSq = [](const Quat& a, const Quat& b) {
+        const float same =
+            (a.w - b.w) * (a.w - b.w) + (a.x - b.x) * (a.x - b.x) +
+            (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z);
+        const float flipped =
+            (a.w + b.w) * (a.w + b.w) + (a.x + b.x) * (a.x + b.x) +
+            (a.y + b.y) * (a.y + b.y) + (a.z + b.z) * (a.z + b.z);
+        return same < flipped ? same : flipped;
+    };
+
+    while (!g_quit) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const double seconds = static_cast<double>(now.QuadPart - start.QuadPart) / ticksPerSecond;
+
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_HOTKEY) {
+                switch (message.wParam) {
+                case kRecenter: recenter = true; break;
+                case kQuit: g_quit = true; break;
+                case kRecord: recorder.toggle(); break;
+                }
+            }
+            DispatchMessageW(&message);
+        }
+        if (g_displayChanged) {
+            g_displayChanged = false;
+            const uint32_t refreshHz = refreshRateIfUnchanged(*output, width, height);
+            if (refreshHz == 0) {
+                // The window would otherwise cover another monitor.
+                throw std::runtime_error("the glasses display changed or was disconnected");
+            }
+            target.setTiming(refreshHz, options.latchMarginMs);
+        }
+
+        // Capture polling is cheap and non-blocking, and must keep running
+        // even while idle or new desktop frames would never be noticed.
+        if (captureOutput) {
+            duplication.updateFrame();
+            if (duplication.texture() != nullptr) {
+                SpatialPanel& panel = panels[0];
+                panel.texture = duplication.texture();
+                panel.quarterTurns = duplication.quarterTurns();
+                float aspect = static_cast<float>(duplication.height()) /
+                    static_cast<float>(duplication.width());
+                if (panel.quarterTurns % 2 != 0) {
+                    aspect = 1.0f / aspect;
+                }
+                panel.heightMeters = panel.widthMeters * aspect;
+            }
+        }
+        if (tracking && !tracker.isRunning()) {
+            tracking = false;
+            std::cerr << "head tracking lost; the screen now follows your head" << std::endl;
+        }
+
+        OrientationSample sample;
+        const bool haveSample = tracking && tracker.buffer().latest(sample);
+
+        // No recomposition when nothing changed: the last presented frame
+        // persists on screen by itself, and the frame-latency waitable is
+        // never touched, so nothing can starve. A rough pose without
+        // extrapolation is enough for the jitter-sized threshold. 6e-7 is
+        // about 0.1 degrees: above the measured sensor noise floor at rest
+        // (about 2e-7) and far below intentional head motion. Test-pattern
+        // mode always renders because it animates with time.
+        Quat roughCamera;
+        if (haveSample) {
+            roughCamera = recenterInverse * computeView(sample, 0.0f);
+        }
+        const float poseDelta = chordSq(roughCamera, lastCamera);
+        const bool skipping = captureOutput && haveRendered && !recenter &&
+            !recorder.recording() && duplication.framesCaptured() == lastCaptured &&
+            poseDelta < 6e-7f;
+        if (skipping) {
+            ++idleSkips;
+        }
+
+        // Reporting runs on every loop iteration so it also covers fully idle
+        // periods, when no frame is ever rendered.
+        if (seconds - statsStart >= 1.0) {
+            const TrackerStats stats = tracker.stats();
+            std::printf(
+                "fps=%.1f latency=%.1fms missed=%u idle=%u imu=%llu gaps=%llu captured=%llu\n",
+                statsFrames / (seconds - statsStart),
+                static_cast<double>(target.pacer().latency()) * 1000.0 / ticksPerSecond,
+                target.pacer().missedFrames(),
+                idleSkips,
+                static_cast<unsigned long long>(stats.sensorPackets),
+                static_cast<unsigned long long>(stats.deviceTimestampGaps),
+                static_cast<unsigned long long>(duplication.framesCaptured()));
+            statsStart = seconds;
+            statsFrames = 0;
+            idleSkips = 0;
+        }
+        if (skipping) {
+            Sleep(4);
+            continue;
+        }
+
+        // Wait for a free frame slot before starting the frame. This anchors
+        // the loop to frame retirement, so the pose latch, render and present
+        // all land in the quiet part of the vertical-blank cycle. The timeout
+        // only guards against the waitable never re-signaling after a long
+        // idle period without presents; presenting anyway is safe because
+        // Present itself enforces the frame latency limit.
+        target.waitForFrameSlot(500);
+        const int64_t latchTime = target.waitForLatch();
+
+        Quat camera;
+        if (haveSample) {
+            const double horizon = options.predictMs / 1000.0 +
+                static_cast<double>(latchTime + target.pacer().latency() - sample.qpcTicks) /
+                    ticksPerSecond;
+            const Quat view = computeView(
+                sample, static_cast<float>(std::clamp(horizon, 0.0, 0.05)));
+            if (recenter) {
+                recenterInverse = recenterReference(view).conjugate();
+                recenter = false;
+            }
+            camera = recenterInverse * view;
+            // The idle comparison pose must be free of extrapolation, just
+            // like the rough estimate it is compared against; extrapolation
+            // noise would otherwise cause a few needless renders every second.
+            lastCamera = recenterInverse * computeView(sample, 0.0f);
+        }
+
+        haveRendered = true;
+        lastCaptured = duplication.framesCaptured();
+
+        renderer.render(
+            target, camera, options.verticalFovDeg * 3.14159265f / 180.0f,
+            static_cast<float>(seconds), panels);
+        recorder.record(target, seconds, camera, sample.orientation);
+        target.present(latchTime);
+        ++statsFrames;
+    }
+
+    tracker.stop();
+    std::cout << "IMU stream stopped: "
+              << (tracker.stats().streamStopAcknowledged ? "yes" : "no") << "\n";
 }
 
 } // namespace
@@ -325,348 +485,20 @@ int wmain(int argc, wchar_t* argv[]) {
         return options.help ? 0 : 1;
     }
 
+    // Two instances would fight over the glasses display and the IMU. The
+    // handle is held until the process exits.
+    CreateMutexW(nullptr, FALSE, L"Local\\GlassDeskCompositor");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        std::cerr << "GlassDesk is already running\n";
+        return 1;
+    }
     SetConsoleCtrlHandler(consoleControlHandler, TRUE);
 
-    if (options.trackTest) {
-        return runTrackTest();
-    }
-
-    using namespace glassdesk;
-
-    const DxgiTopology topology = enumerateDxgiTopology();
-    std::optional<DxgiOutputInfo> output =
-        options.outputName.empty()
-            ? findGlassesOutput(topology)
-            : findOutputByName(topology, options.outputName);
-    if (!output || !output->attachedToDesktop) {
-        std::wcerr << L"Could not find an attached glasses output. Use --output.\n";
-        return 1;
-    }
-
-    const uint32_t width = output->currentWidth != 0
-        ? output->currentWidth
-        : static_cast<uint32_t>(output->desktopRight - output->desktopLeft);
-    const uint32_t height = output->currentHeight != 0
-        ? output->currentHeight
-        : static_cast<uint32_t>(output->desktopBottom - output->desktopTop);
-
-    std::wcout << L"Target output: " << output->deviceName
-               << L" " << width << L"x" << height
-               << L" @ " << output->currentRefreshHz << L" Hz"
-               << L" rect=(" << output->desktopLeft << L"," << output->desktopTop
-               << L")-(" << output->desktopRight << L"," << output->desktopBottom << L")\n";
-
-    AppWindow app;
-    if (!createBorderlessWindow(
-            app, output->desktopLeft, output->desktopTop, width, height)) {
-        std::wcerr << L"Failed to create the window\n";
-        return 1;
-    }
-
-    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter = findAdapterForOutput(output->deviceName);
-    if (!adapter) {
-        std::wcerr << L"Failed to find the DXGI adapter owning the output\n";
-        return 1;
-    }
-    DXGI_ADAPTER_DESC1 adapterDesc{};
-    adapter->GetDesc1(&adapterDesc);
-    std::wcout << L"Render adapter: " << adapterDesc.Description << L"\n";
-
-    // Pick the capture output. Default: the first other attached output on the
-    // same adapter — for the target handheld that is the internal panel, and
-    // staying on one adapter avoids every cross-GPU copy.
-    std::optional<DxgiOutputInfo> captureOutput;
-    if (options.captureName == L"none") {
-        // Procedural test pattern instead of capture.
-    } else if (!options.captureName.empty()) {
-        captureOutput = findOutputByName(topology, options.captureName);
-        if (!captureOutput) {
-            std::wcerr << L"capture output not found: " << options.captureName << L"\n";
-        }
-    } else {
-        for (const DxgiAdapterInfo& adapterInfo : topology.adapters) {
-            if (adapterInfo.luid != static_cast<int64_t>(
-                    (static_cast<uint64_t>(adapterDesc.AdapterLuid.HighPart) << 32) |
-                    static_cast<uint32_t>(adapterDesc.AdapterLuid.LowPart))) {
-                continue;
-            }
-            for (const DxgiOutputInfo& candidate : adapterInfo.outputs) {
-                if (candidate.attachedToDesktop && candidate.deviceName != output->deviceName) {
-                    captureOutput = candidate;
-                    break;
-                }
-            }
-        }
-    }
-
-    D3D11PresentTarget target;
     try {
-        target.initialize(adapter.Get(), app.hwnd, width, height, 1);
+        run(options);
+        return 0;
     } catch (const std::exception& error) {
-        std::cerr << "present-target initialization failed: " << error.what() << "\n";
+        std::cerr << "GlassDesk stopped: " << error.what() << "\n";
         return 1;
     }
-
-    SceneRenderer renderer;
-    try {
-        renderer.initialize(target.device(), target.context());
-    } catch (const std::exception& error) {
-        std::cerr << "renderer initialization failed: " << error.what() << "\n";
-        return 1;
-    }
-
-    ImuTracker tracker;
-    bool tracking = false;
-    if (!options.noTracking) {
-        std::string error;
-        tracking = tracker.start(error);
-        if (!tracking) {
-            std::cerr << "IMU tracking unavailable, continuing static: " << error << "\n";
-        } else {
-            std::cout << "IMU tracking active\n";
-        }
-    }
-
-    // Capture is created on the render device itself when the output shares the
-    // adapter, which is the zero-cross-GPU-copy path this machine is built around.
-    DesktopDuplication duplication;
-    bool capturing = false;
-    if (captureOutput) {
-        try {
-            duplication.initialize(target.device(), target.context(), captureOutput->deviceName);
-            capturing = true;
-            std::wcout << L"Capturing " << captureOutput->deviceName
-                       << L" (" << duplication.width() << L"x" << duplication.height() << L")\n";
-        } catch (const std::exception& error) {
-            std::cerr << "capture initialization failed: " << error.what() << "\n";
-        }
-    } else if (options.captureName != L"none") {
-        std::wcout << L"No same-adapter capture output found; using test pattern\n";
-    }
-
-    // Default productivity layout: one large central panel. Distances in meters.
-    std::vector<SpatialPanel> panels;
-    {
-        SpatialPanel center;
-        center.center = {0.0f, 0.0f, 2.2f};
-        center.widthMeters = 1.55f;
-        center.heightMeters = 0.87f;
-        panels.push_back(center);
-    }
-
-    const int64_t frequency = qpcFrequency();
-    const int64_t startTime = qpcNow();
-    bool recenterLatch = false;
-    bool fLatch = false;
-    bool pLatch = false;
-    bool f9Latch = false;
-    bool recording = false;
-    int recordIndex = 0;
-    int frameCounter = 0;
-    int uvFlipMode = 0;
-    bool uvModeInitialized = false;
-
-    // The image rotation is saved only when the user overrides what DXGI reports.
-    if (FILE* cfg = std::fopen("glassdesk-config.txt", "r")) {
-        int rotation = 0;
-        if (std::fscanf(cfg, "rotationOverride=%d", &rotation) == 1 &&
-            rotation >= 0 && rotation < 4) {
-            uvFlipMode = rotation;
-            uvModeInitialized = true;
-            std::printf("loaded image rotation override: %d\n", rotation);
-        }
-        std::fclose(cfg);
-    }
-
-    Quat recenterInverse = Quat::identity();
-    bool haveRecenter = false;
-
-    uint64_t frameCount = 0;
-    int64_t statsWindowStart = qpcNow();
-    uint32_t statsWindowFrames = 0;
-    DXGI_FRAME_STATISTICS previousStats{};
-    bool havePreviousStats = false;
-
-    RECT actualRect{};
-    GetWindowRect(app.hwnd, &actualRect);
-    std::wcout << L"Window rect: (" << actualRect.left << L"," << actualRect.top
-               << L")-(" << actualRect.right << L"," << actualRect.bottom << L")\n";
-    std::wcout << L"Rendering. Ctrl+Alt+R = recenter, Ctrl+Alt+Q = quit.\n";
-
-    while (!app.quitRequested && !g_consoleCloseRequested.load(std::memory_order_relaxed)) {
-        MSG message{};
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-
-        // Global key state so input works regardless of focus. The modifiers
-        // keep ordinary typing in other apps from triggering these.
-        const auto isDown = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
-        const bool modifiers = isDown(VK_CONTROL) && isDown(VK_MENU);
-        const bool rDown = modifiers && isDown('R');
-        const bool quitDown = modifiers && isDown('Q');
-        const bool fDown = modifiers && isDown('F');
-        if (fDown && !fLatch) {
-            uvFlipMode = (uvFlipMode + 1) % 4;
-            uvModeInitialized = true;
-            if (FILE* cfg = std::fopen("glassdesk-config.txt", "w")) {
-                std::fprintf(cfg, "rotationOverride=%d\n", uvFlipMode);
-                std::fclose(cfg);
-            }
-            std::printf("uv flip mode %d\n", uvFlipMode);
-        }
-        fLatch = fDown;
-        const bool pDown = modifiers && isDown('P');
-        if (pDown && !pLatch && capturing) {
-            if (duplication.dumpTextureToFile("capture-dump.bmp")) {
-                std::printf("capture texture dumped\n");
-            }
-        }
-        pLatch = pDown;
-        const bool f9Down = modifiers && isDown(VK_F9);
-        if (f9Down && !f9Latch) {
-            CreateDirectoryW(L"frames", nullptr);
-            recording = !recording;
-            recordIndex = 0;
-            std::printf("frame recording %s\n", recording ? "ON" : "off");
-        }
-        f9Latch = f9Down;
-
-        if (quitDown) {
-            break;
-        }
-
-        if (!target.waitFrameLatency(500)) {
-            continue;
-        }
-
-        const int64_t now = qpcNow();
-        const double timeSeconds = static_cast<double>(now - startTime) / frequency;
-
-        Quat cameraOrientation = Quat::identity();
-        Quat fusedOrientation = Quat::identity();
-        if (tracking) {
-            const int64_t predictTicks =
-                now + static_cast<int64_t>(options.predictMs * frequency / 1000.0f);
-            OrientationSample sample{};
-            if (tracker.buffer().sampleAtOrBefore(predictTicks, sample)) {
-                // Extrapolate with body-frame angular velocity to the predicted
-                // scanout time.
-                double extrapolateSec =
-                    static_cast<double>(predictTicks - sample.qpcTicks) / frequency;
-                extrapolateSec = std::clamp(extrapolateSec, 0.0, 0.05);
-                const Quat fused = sample.orientation.integrateGyro(
-                    sample.gyroRadPerSec, static_cast<float>(extrapolateSec));
-
-                fusedOrientation = fused;
-                const Quat renderOrientation = renderFromFusion(fused);
-                if (!haveRecenter || (rDown && !recenterLatch)) {
-                    recenterInverse = recenterReference(renderOrientation).conjugate();
-                    haveRecenter = true;
-                }
-                cameraOrientation = (recenterInverse * renderOrientation).normalized();
-            }
-        }
-        recenterLatch = rDown;
-
-        if (capturing) {
-            duplication.updateFrame();
-            if (duplication.texture() != nullptr) {
-                if (!uvModeInitialized) {
-                    // DXGI reports rotation 1-4 (identity/90/180/270); map to
-                    // shader rotation modes. F key still fine-tunes visually.
-                    uvFlipMode = (4 - (duplication.rotation() - 1)) % 4;
-                    uvModeInitialized = true;
-                    std::printf("dxgi rotation %d -> uv mode %d\n",
-                        duplication.rotation(), uvFlipMode);
-                    if (FILE* dbg = std::fopen("rotation-debug.txt", "w")) {
-                        std::fprintf(dbg, "dxgiRotation=%d texW=%u texH=%u uvMode=%d\n",
-                            duplication.rotation(), duplication.width(), duplication.height(), uvFlipMode);
-                        std::fclose(dbg);
-                    }
-                }
-                panels[0].uvFlipMode = uvFlipMode;
-                panels[0].texture = duplication.texture();
-                panels[0].useTexture = true;
-                // Aspect follows the visual (post-rotation) dimensions.
-                if (duplication.height() != 0) {
-                    const bool oddRotation = (uvFlipMode % 2) != 0;
-                    const float w = static_cast<float>(duplication.width());
-                    const float h = static_cast<float>(duplication.height());
-                    const float visualAspect = oddRotation ? (h / w) : (w / h);
-                    panels[0].heightMeters = panels[0].widthMeters / visualAspect;
-                }
-            }
-        }
-
-        try {
-            renderer.render(
-                target,
-                cameraOrientation,
-                options.verticalFovDeg * 3.14159265f / 180.0f,
-                static_cast<float>(timeSeconds),
-                panels);
-            // Record before present: after the flip the backbuffer contents
-            // are no longer owned by the application.
-            if (recording && (frameCounter++ % 8) == 0 && recordIndex < 240) {
-                char path[64];
-                std::snprintf(path, sizeof(path), "frames/frame%04d.bmp", recordIndex);
-                target.dumpBackbufferToFile(path);
-                if (FILE* lf = std::fopen("frames/orientations.csv", recordIndex == 0 ? "w" : "a")) {
-                    std::fprintf(lf, "%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
-                        recordIndex, timeSeconds,
-                        cameraOrientation.w, cameraOrientation.x,
-                        cameraOrientation.y, cameraOrientation.z,
-                        fusedOrientation.w, fusedOrientation.x,
-                        fusedOrientation.y, fusedOrientation.z);
-                    std::fclose(lf);
-                }
-                ++recordIndex;
-            }
-            target.present();
-        } catch (const std::exception& error) {
-            std::cerr << "render failure: " << error.what() << "\n";
-            break;
-        }
-
-        ++frameCount;
-        ++statsWindowFrames;
-        const int64_t statsNow = qpcNow();
-        if (statsNow - statsWindowStart >= frequency) {
-            const double windowSeconds =
-                static_cast<double>(statsNow - statsWindowStart) / frequency;
-            const double fps = statsWindowFrames / windowSeconds;
-            DXGI_FRAME_STATISTICS stats = target.frameStatistics();
-            uint32_t presents = 0;
-            if (havePreviousStats) {
-                presents = stats.PresentCount - previousStats.PresentCount;
-            }
-            previousStats = stats;
-            havePreviousStats = true;
-
-            const TrackerStats ts = tracker.stats();
-            std::printf(
-                "fps=%.1f dxgi-presents=%u imu-packets=%llu timeouts=%llu gaps=%llu captured=%llu\n",
-                fps,
-                presents,
-                static_cast<unsigned long long>(ts.sensorPackets),
-                static_cast<unsigned long long>(ts.readTimeouts),
-                static_cast<unsigned long long>(ts.deviceTimestampGaps),
-                static_cast<unsigned long long>(duplication.framesCaptured()));
-            statsWindowStart = statsNow;
-            statsWindowFrames = 0;
-        }
-    }
-
-    std::cout << "Shutting down; stopping IMU stream...\n";
-    tracker.stop();
-    const TrackerStats finalStats = tracker.stats();
-    std::cout << "stream stop acknowledged: " << (finalStats.streamStopAcknowledged ? "yes" : "no")
-              << ", calibration loaded: " << (finalStats.calibrationLoaded ? "yes" : "no") << "\n";
-
-    if (app.hwnd != nullptr) {
-        DestroyWindow(app.hwnd);
-    }
-    return 0;
 }

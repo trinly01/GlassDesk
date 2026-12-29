@@ -77,15 +77,6 @@ struct Quat {
     }
 };
 
-// Extract the yaw (rotation about world Y) component of a quaternion.
-// Used for yaw-only recentering so pitch/roll alignment to gravity is preserved.
-inline Quat yawOnly(const Quat& q) {
-    // Project the forward vector onto the XZ plane and measure its yaw.
-    const Vec3 forward = q.rotate({0, 0, -1});
-    const float yaw = std::atan2(forward.x, -forward.z);
-    return Quat::fromAxisAngle({0, 1, 0}, yaw);
-}
-
 struct Mat4 {
     float m[16] = {};
 

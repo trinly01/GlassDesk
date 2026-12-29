@@ -1,8 +1,8 @@
 #include "render/d3d11_backend.h"
 
+#include <format>
+#include <fstream>
 #include <stdexcept>
-#include <cstdio>
-#include <vector>
 #include <string>
 
 using Microsoft::WRL::ComPtr;
@@ -10,44 +10,33 @@ using Microsoft::WRL::ComPtr;
 namespace glassdesk {
 namespace {
 
-[[noreturn]] void throwHr(HRESULT hr, const char* what) {
-    std::string message = what;
-    message += " (hr=0x" + std::to_string(static_cast<uint32_t>(hr)) + ")";
-    throw std::runtime_error(message);
-}
-
 void checkHr(HRESULT hr, const char* what) {
     if (FAILED(hr)) {
-        throwHr(hr, what);
+        throw std::runtime_error(
+            std::format("{} failed (hr=0x{:08x})", what, static_cast<uint32_t>(hr)));
     }
 }
 
 } // namespace
 
 D3D11PresentTarget::~D3D11PresentTarget() {
-    // Release the waitable before the swapchain.
-    if (frameLatencyWaitable_ != nullptr) {
-        CloseHandle(frameLatencyWaitable_);
-        frameLatencyWaitable_ = nullptr;
+    for (HANDLE handle : {frameLatencyWaitable_, latchTimer_}) {
+        if (handle != nullptr) {
+            CloseHandle(handle);
+        }
     }
-    backBufferRtv_.Reset();
-    swapChain_.Reset();
-    context_.Reset();
-    device_.Reset();
 }
 
 void D3D11PresentTarget::initialize(
     IDXGIAdapter1* adapter,
     HWND hwnd,
     uint32_t width,
-    uint32_t height,
-    uint32_t syncInterval) {
+    uint32_t height) {
     if (adapter == nullptr || hwnd == nullptr || width == 0 || height == 0) {
         throw std::invalid_argument("invalid present-target arguments");
     }
     width_ = width;
     height_ = height;
-    syncInterval_ = syncInterval;
 
     const UINT deviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     const D3D_FEATURE_LEVEL requestedLevels[] = {
@@ -111,36 +100,56 @@ void D3D11PresentTarget::initialize(
     // Prevent the legacy fullscreen-exclusive transition path; we stay borderless.
     factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
-    ComPtr<ID3D11Texture2D> backBuffer;
-    checkHr(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer)), "GetBuffer(0)");
-    backBufferTexture_ = backBuffer;
+    checkHr(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer_)), "GetBuffer(0)");
     checkHr(
-        device_->CreateRenderTargetView(backBuffer.Get(), nullptr, &backBufferRtv_),
+        device_->CreateRenderTargetView(backBuffer_.Get(), nullptr, &backBufferRtv_),
         "CreateRenderTargetView");
+
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    qpcFrequency_ = frequency.QuadPart;
+    latchTimer_ = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 }
 
-bool D3D11PresentTarget::waitFrameLatency(uint32_t timeoutMs) {
-    const DWORD result = WaitForSingleObjectEx(frameLatencyWaitable_, timeoutMs, FALSE);
-    return result == WAIT_OBJECT_0;
+void D3D11PresentTarget::setTiming(uint32_t refreshHz, float latchMarginMs) {
+    pacer_.configure(
+        qpcFrequency_, refreshHz, static_cast<int64_t>(latchMarginMs * qpcFrequency_ / 1000.0f));
 }
 
-void D3D11PresentTarget::present() {
-    const HRESULT hr = swapChain_->Present(syncInterval_, 0);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-        throw std::runtime_error("device removed during present");
-    }
+bool D3D11PresentTarget::waitForFrameSlot(uint32_t timeoutMs) {
+    return WaitForSingleObjectEx(frameLatencyWaitable_, timeoutMs, FALSE) == WAIT_OBJECT_0;
 }
 
-DXGI_FRAME_STATISTICS D3D11PresentTarget::frameStatistics() const {
+int64_t D3D11PresentTarget::waitForLatch() {
     DXGI_FRAME_STATISTICS stats{};
-    if (swapChain_) {
-        swapChain_->GetFrameStatistics(&stats);
+    if (SUCCEEDED(swapChain_->GetFrameStatistics(&stats)) && stats.SyncQPCTime.QuadPart != 0) {
+        pacer_.onStatistics(
+            stats.SyncQPCTime.QuadPart,
+            stats.SyncRefreshCount,
+            stats.PresentCount,
+            stats.PresentRefreshCount);
     }
-    return stats;
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    LARGE_INTEGER delay{};
+    delay.QuadPart =
+        -(pacer_.latchTime(now.QuadPart) - now.QuadPart) * 10'000'000 / qpcFrequency_;
+    if (delay.QuadPart < 0 && latchTimer_ != nullptr &&
+        SetWaitableTimer(latchTimer_, &delay, 0, nullptr, nullptr, FALSE)) {
+        WaitForSingleObject(latchTimer_, 100);
+        QueryPerformanceCounter(&now);
+    }
+    return now.QuadPart;
 }
 
-HRESULT D3D11PresentTarget::lastDeviceRemovedReason() const {
-    return device_ ? device_->GetDeviceRemovedReason() : S_OK;
+void D3D11PresentTarget::present(int64_t latchTime) {
+    checkHr(swapChain_->Present(1, 0), "Present");
+    UINT presentId = 0;
+    if (SUCCEEDED(swapChain_->GetLastPresentCount(&presentId))) {
+        pacer_.onPresent(presentId, latchTime);
+    }
 }
 
 ComPtr<IDXGIAdapter1> findAdapterForOutput(const std::wstring& outputDeviceName) {
@@ -151,12 +160,12 @@ ComPtr<IDXGIAdapter1> findAdapterForOutput(const std::wstring& outputDeviceName)
 
     for (UINT adapterIndex = 0;; ++adapterIndex) {
         ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(adapterIndex, &adapter) == DXGI_ERROR_NOT_FOUND) {
+        if (FAILED(factory->EnumAdapters1(adapterIndex, &adapter))) {
             break;
         }
         for (UINT outputIndex = 0;; ++outputIndex) {
             ComPtr<IDXGIOutput> output;
-            if (adapter->EnumOutputs(outputIndex, &output) == DXGI_ERROR_NOT_FOUND) {
+            if (FAILED(adapter->EnumOutputs(outputIndex, &output))) {
                 break;
             }
             DXGI_OUTPUT_DESC desc{};
@@ -170,40 +179,42 @@ ComPtr<IDXGIAdapter1> findAdapterForOutput(const std::wstring& outputDeviceName)
 }
 
 bool D3D11PresentTarget::dumpBackbufferToFile(const char* path) {
-    if (!backBufferTexture_) return false;
     D3D11_TEXTURE2D_DESC desc{};
-    backBufferTexture_->GetDesc(&desc);
-    D3D11_TEXTURE2D_DESC stagingDesc = desc;
-    stagingDesc.Usage = D3D11_USAGE_STAGING;
-    stagingDesc.BindFlags = 0;
-    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    stagingDesc.MiscFlags = 0;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
-    if (FAILED(device_->CreateTexture2D(&stagingDesc, nullptr, &staging))) return false;
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-    device_->GetImmediateContext(&context);
-    context->CopyResource(staging.Get(), backBufferTexture_.Get());
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
-    FILE* f = std::fopen(path, "wb");
-    if (f) {
-        const uint32_t rowBytes = desc.Width * 4;
-        const uint32_t imageSize = rowBytes * desc.Height;
-        auto w16 = [f](uint16_t v){ std::fwrite(&v,2,1,f); };
-        auto w32 = [f](uint32_t v){ std::fwrite(&v,4,1,f); };
-        std::fwrite("BM",1,2,f);
-        w32(54+imageSize); w32(0); w32(54); w32(40);
-        w32(desc.Width); w32(desc.Height); w16(1); w16(32);
-        w32(0); w32(imageSize); w32(2835); w32(2835); w32(0); w32(0);
-        std::vector<uint8_t> row(rowBytes);
-        for (int y = (int)desc.Height - 1; y >= 0; --y) {
-            memcpy(row.data(), (const uint8_t*)mapped.pData + (size_t)y * mapped.RowPitch, rowBytes);
-            std::fwrite(row.data(), 1, rowBytes, f);
-        }
-        std::fclose(f);
+    backBuffer_->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &staging))) {
+        return false;
     }
-    context->Unmap(staging.Get(), 0);
-    return f != nullptr;
+    context_->CopyResource(staging.Get(), backBuffer_.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        return false;
+    }
+
+    BITMAPINFOHEADER info{};
+    info.biSize = sizeof(info);
+    info.biWidth = static_cast<LONG>(desc.Width);
+    info.biHeight = -static_cast<LONG>(desc.Height);  // top-down rows
+    info.biPlanes = 1;
+    info.biBitCount = 32;
+    BITMAPFILEHEADER header{};
+    header.bfType = 0x4d42;  // "BM"
+    header.bfOffBits = sizeof(header) + sizeof(info);
+    header.bfSize = header.bfOffBits + desc.Width * desc.Height * 4;
+
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    file.write(reinterpret_cast<const char*>(&info), sizeof(info));
+    for (UINT y = 0; y < desc.Height; ++y) {
+        file.write(
+            static_cast<const char*>(mapped.pData) + size_t{y} * mapped.RowPitch, desc.Width * 4);
+    }
+    context_->Unmap(staging.Get(), 0);
+    return file.good();
 }
 
 } // namespace glassdesk

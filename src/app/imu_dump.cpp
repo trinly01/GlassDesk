@@ -19,7 +19,7 @@ struct Cue {
     const char* instruction;
 };
 
-int main() {
+int main(int argc, char* argv[]) {
     const Cue cues[] = {
         {0,  "Sit still, look straight ahead"},
         {6,  "Turn right slowly"},
@@ -31,9 +31,11 @@ int main() {
         {43, "Done"},
     };
 
-    FILE* out = std::fopen("imudump_cued.csv", "w");
-    if (!out) {
-        std::fprintf(stderr, "cannot open output csv\n");
+    // "x" fails instead of overwriting an earlier recording.
+    const char* path = argc > 1 ? argv[1] : "imudump.csv";
+    FILE* out = nullptr;
+    if (fopen_s(&out, path, "wx") != 0) {
+        std::fprintf(stderr, "cannot create %s (does it already exist?)\n", path);
         return 1;
     }
     std::fprintf(out, "t_ms,qw,qx,qy,qz,gx,gy,gz,ax,ay,az\n");
@@ -56,7 +58,7 @@ int main() {
 
     const auto start = std::chrono::steady_clock::now();
     size_t nextCue = 0;
-    uint64_t lastSeq = 0;
+    uint64_t lastDeviceNs = 0;
     while (true) {
         const auto now = std::chrono::steady_clock::now();
         const double elapsed = std::chrono::duration<double>(now - start).count();
@@ -73,8 +75,8 @@ int main() {
         }
 
         OrientationSample s{};
-        if (tracker.buffer().latest(s) && s.sequence != lastSeq) {
-            lastSeq = s.sequence;
+        if (tracker.buffer().latest(s) && s.deviceNs != lastDeviceNs) {
+            lastDeviceNs = s.deviceNs;
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
             std::fprintf(out, "%lld,%.6f,%.6f,%.6f,%.6f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n",
                 (long long)ms,

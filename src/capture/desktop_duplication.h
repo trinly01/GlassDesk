@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <windows.h>
 #include <dxgi1_6.h>
@@ -19,11 +18,6 @@ namespace glassdesk {
 // and there is no cross-GPU copy at all.
 class DesktopDuplication {
 public:
-    DesktopDuplication() = default;
-    ~DesktopDuplication();
-    DesktopDuplication(const DesktopDuplication&) = delete;
-    DesktopDuplication& operator=(const DesktopDuplication&) = delete;
-
     // outputDeviceName: Win32 device name such as L"\\\\.\\DISPLAY1".
     // device/context: created on the adapter owning that output.
     void initialize(
@@ -31,28 +25,21 @@ public:
         ID3D11DeviceContext* context,
         const std::wstring& outputDeviceName);
 
-    // Polls for a new frame without blocking. Copies it into the persistent
-    // texture when available. Returns true when the texture was updated.
-    // Handles access-lost by recreating the duplication on the next call.
-    bool updateFrame();
+    // Polls for a new desktop image without blocking and copies it into the
+    // persistent texture. If Windows revokes the duplication (lock screen, UAC,
+    // mode change), it is recreated periodically and the last image is kept.
+    void updateFrame();
 
+    // Null until the first image arrives.
     ID3D11ShaderResourceView* texture() const { return textureSrv_.Get(); }
-    // Debug: copies the persistent texture to CPU memory (BGRA rows). Returns
-    // false when no frame has been captured yet.
-    bool dumpTextureToFile(const char* path);
+    // Texture size, in the panel's native orientation.
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
-    // DXGI rotation of the desktop image: 1=identity, 2=90, 3=180, 4=270.
-    // The texture data is in the panel-native unrotated orientation.
-    int rotation() const { return rotation_; }
-    bool active() const { return duplication_ != nullptr; }
-
+    // Quarter turns that bring the texture upright.
+    uint32_t quarterTurns() const { return quarterTurns_; }
     uint64_t framesCaptured() const { return framesCaptured_; }
-    uint64_t timeouts() const { return timeouts_; }
-    uint64_t accessLostCount() const { return accessLostCount_; }
 
 private:
-    void releaseDuplication();
     bool createDuplication();
     bool copyFrameTexture(IDXGIResource* resource);
 
@@ -66,10 +53,10 @@ private:
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;
-    int rotation_ = 1;
+    uint32_t quarterTurns_ = 0;
+    bool needsImage_ = true;
+    uint64_t retryAtMs_ = 0;
     uint64_t framesCaptured_ = 0;
-    uint64_t timeouts_ = 0;
-    uint64_t accessLostCount_ = 0;
 };
 
 } // namespace glassdesk

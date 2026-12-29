@@ -42,15 +42,16 @@ public:
 
     std::vector<uint8_t> readCalibrationBlob(uint32_t timeoutMs = 1000);
 
-    // Returns false on timeout. Reports are normalized to remove a leading zero
-    // report-ID byte if Windows includes one.
-    bool readReport(std::vector<uint8_t>& report, uint32_t timeoutMs);
+    // Returns an empty span on timeout. The data stays valid until the next call.
+    // A leading zero report-ID byte is removed if Windows includes one.
+    std::span<const uint8_t> readReport(uint32_t timeoutMs);
 
 private:
     void writePayload64(const std::array<uint8_t, kXrealHidPayloadSize>& payload);
 
     HidDeviceInfo info_;
     HidDevice device_;
+    std::vector<uint8_t> reportBuffer_;
 };
 
 } // namespace glassdesk

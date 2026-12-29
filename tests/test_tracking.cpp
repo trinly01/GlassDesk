@@ -1,9 +1,11 @@
+#include "render/frame_pacer.h"
 #include "tracking/gyro_bias.h"
 #include "tracking/madgwick.h"
 #include "tracking/view_orientation.h"
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 using namespace glassdesk;
 
@@ -122,6 +124,39 @@ void testBiasLearning() {
     CHECK(worn.bias().length() < 0.15f * kDeg);
 }
 
+void testFramePacer() {
+    // One tick per microsecond, 100 Hz display, 3 ms margin.
+    FramePacer pacer;
+    pacer.configure(1'000'000, 100, 3000);
+    CHECK(pacer.latchTime(1234) == 1234);  // no statistics yet
+
+    uint32_t refresh = 1;
+    uint32_t id = 1;
+    const auto showFrame = [&](uint32_t refreshes) {
+        const int64_t blank = 10'000 * int64_t{refresh};
+        const int64_t latch = pacer.latchTime(blank + 100);
+        pacer.onPresent(++id, latch);
+        refresh += refreshes;
+        pacer.onStatistics(10'000 * int64_t{refresh}, refresh, id, refresh);
+        return latch - blank;
+    };
+    pacer.onStatistics(10'000, refresh, id, refresh);
+    CHECK(showFrame(1) == 7000);
+    for (int i = 0; i < 100; ++i) {
+        showFrame(1);
+    }
+    CHECK(std::abs(pacer.latency() - 3000) < 20);
+    CHECK(pacer.missedFrames() == 0);
+
+    showFrame(2);
+    CHECK(pacer.missedFrames() == 1);
+    CHECK(showFrame(1) < 6100);
+    for (int i = 0; i < 2000; ++i) {
+        showFrame(1);
+    }
+    CHECK(pacer.margin() == 3000);
+}
+
 } // namespace
 
 int main() {
@@ -130,6 +165,7 @@ int main() {
     testViewAxes();
     testRecenterCentersAndStaysLevel();
     testBiasLearning();
+    testFramePacer();
     if (failures == 0) {
         std::puts("tracking tests passed");
     }

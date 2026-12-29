@@ -12,13 +12,10 @@ namespace glassdesk {
 
 struct TrackerStats {
     uint64_t sensorPackets = 0;
-    uint64_t otherPackets = 0;
     uint64_t readTimeouts = 0;
-    uint64_t parseFailures = 0;
     uint64_t deviceTimestampGaps = 0;
     bool calibrationLoaded = false;
     bool streamStopAcknowledged = false;
-    std::string lastError;
 };
 
 // Owns the dedicated IMU thread. The render thread never performs HID I/O;
@@ -33,34 +30,35 @@ public:
 
     // Enumerates the glasses, opens the IMU interface, performs the
     // stop/calibrate/start sequence, and spawns the read thread.
-    // Returns false and fills errorMessage on failure.
+    // Returns false and fills errorMessage on failure. Call at most once.
     bool start(std::string& errorMessage);
 
     // Signals shutdown. The thread itself performs the stop-stream handshake
     // with a time-bounded acknowledgement drain before closing the device.
     void stop();
 
-    bool isRunning() const { return running_.load(std::memory_order_acquire); }
+    // Becomes false if the glasses are unplugged while tracking.
+    bool isRunning() const { return state_.load(std::memory_order_acquire) == State::Running; }
 
     const OrientationBuffer& buffer() const { return buffer_; }
 
     TrackerStats stats() const;
 
 private:
+    enum class State { Starting, Running, Stopped };
+
     void threadMain();
 
     OrientationBuffer buffer_;
     std::thread thread_;
+    std::atomic<State> state_{State::Starting};
     std::atomic_bool stopRequested_{false};
-    std::atomic_bool running_{false};
-    mutable std::atomic<uint64_t> statSensor_{0};
-    mutable std::atomic<uint64_t> statOther_{0};
-    mutable std::atomic<uint64_t> statTimeouts_{0};
-    mutable std::atomic<uint64_t> statParseFailures_{0};
-    mutable std::atomic<uint64_t> statDeviceGaps_{0};
+    std::atomic<uint64_t> sensorPackets_{0};
+    std::atomic<uint64_t> readTimeouts_{0};
+    std::atomic<uint64_t> deviceTimestampGaps_{0};
     std::atomic_bool calibrationLoaded_{false};
-    std::atomic_bool stopAcked_{false};
-    std::string lastError_;
+    std::atomic_bool stopAcknowledged_{false};
+    std::string lastError_;  // written before state_ becomes Stopped
 };
 
 // Extracts a 3-float vector following a JSON key such as "gyro_bias" from the
