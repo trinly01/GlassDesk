@@ -29,6 +29,18 @@ The target is smooth productivity, not benchmark-only throughput. The Air 2 Pro 
 
 ## Measurement plan
 
+### Measured so far (60 Hz mode, single center panel, AMD 890M)
+
+| Metric | Measured | Method |
+|---|---:|---|
+| Pose latch-to-display latency | ~4.7 ms | `DXGI_FRAME_STATISTICS`, per-frame latch association |
+| Sustained frame rate, all CPU cores busy | 60 fps, ~6 ms latency | render thread at `THREAD_PRIORITY_HIGHEST` |
+| Idle CPU (still head, static desktop) | ~2% of one core | recomposition skipped entirely |
+| Active CPU | ~6% of one core | |
+| IMU report rate | ~1000 Hz, zero timestamp gaps | in-app counters |
+| Stationary yaw drift after bias settling | ~0.15 deg/min | offline replay of IMU recordings |
+| Working set | ~42 MB | |
+
 ### Presentation
 
 - Use `DXGI_FRAME_STATISTICS` in-app.

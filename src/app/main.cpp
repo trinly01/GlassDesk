@@ -49,6 +49,7 @@ struct Options {
     std::wstring captureName;  // empty: auto-pick
     bool noCapture = false;
     bool noTracking = false;
+    bool record = false;
     bool help = false;
     float verticalFovDeg = 23.5f;
     float predictMs = 8.0f;
@@ -66,6 +67,7 @@ void printUsage() {
         L"  --capture \\\\.\\DISPLAY1  capture this output into the central panel\n"
         L"  --no-capture            procedural test panel instead of desktop capture\n"
         L"  --no-tracking           render without the IMU (static wall)\n"
+        L"  --record                start frame recording immediately (diagnostics)\n"
         L"  --fov-deg N             vertical field of view in degrees (default 23.5)\n"
         L"  --predict-ms N          extra prediction past the start of scanout (default 8)\n"
         L"  --latch-margin-ms N     head-pose sampling time before vertical blank (default 5)\n"
@@ -89,6 +91,8 @@ bool parseOptions(int argc, wchar_t* argv[], Options& options) {
             continue;
         } else if (arg == L"--no-tracking") {
             options.noTracking = true;
+        } else if (arg == L"--record") {
+            options.record = true;
             continue;
         } else if (value == nullptr) {
             return false;
@@ -306,6 +310,9 @@ void run(const Options& options) {
     uint32_t statsFrames = 0;
 
     FrameRecorder recorder;
+    if (options.record) {
+        recorder.toggle();
+    }
     Quat recenterInverse;
     Quat lastCamera;
     uint64_t lastCaptured = 0;
