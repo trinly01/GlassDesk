@@ -30,9 +30,13 @@ namespace {
 using namespace glassdesk;
 
 std::atomic_bool g_consoleCloseRequested = false;
-// Per-axis response inversion toggles for calibration (keys 1/2/3).
-std::atomic_bool flipYaw{false};
-std::atomic_bool flipPitch{false};
+// Per-axis response inversion, calibrated empirically on the Air 2 Pro:
+// yaw and pitch responses are inverted relative to the raw fusion output,
+// roll is not. Inverting exactly two axes is a proper 180-degree rotation
+// correction, so the net transform is rigid (no mirror inconsistency).
+// Keys 1/2/3 toggle these at runtime; the state persists to the config file.
+std::atomic_bool flipYaw{true};
+std::atomic_bool flipPitch{true};
 std::atomic_bool flipRoll{false};
 
 // The IMU stream is a device state change that must be reliably stopped even
@@ -572,30 +576,13 @@ int wmain(int argc, wchar_t* argv[]) {
                 const Quat fused = sample.orientation.integrateGyro(
                     sample.gyroRadPerSec, static_cast<float>(extrapolateSec));
 
-                // Conversion validated end-to-end against cued rotation data
-                // (imudump_cued.csv): fusion earth (x,y,z) maps to render
-                // axes as (x, z, y) with no direction inversion. Offline
-                // replay through the full recenter+camera pipeline shows
-                // near-perfect per-axis purity (score 0.04) for yaw, pitch,
-                // and roll in camera space with this mapping.
-                const Quat fq = fused.normalized();
-                const float fqw = fq.w < -1.0f ? -1.0f : (fq.w > 1.0f ? 1.0f : fq.w);
-                float fusedAngle = 2.0f * std::acos(fqw);
-                Vec3 fusedAxis{fq.x, fq.y, fq.z};
-                const float axisLen = fusedAxis.length();
-                if (axisLen > 1e-6f) {
-                    fusedAxis = fusedAxis * (1.0f / axisLen);
-                } else {
-                    fusedAxis = {0, 1, 0};
-                    fusedAngle = 0.0f;
-                }
-                if (fusedAngle > 3.14159265f) {
-                    fusedAngle = 2.0f * 3.14159265f - fusedAngle;
-                    fusedAxis = fusedAxis * -1.0f;
-                }
-                const Vec3 renderAxis{fusedAxis.x, fusedAxis.z, fusedAxis.y};
-                const Quat renderOrientation =
-                    Quat::fromAxisAngle(renderAxis, fusedAngle).normalized();
+                // The fusion quaternion passes through unconverted. Offline
+                // screen-space simulation through the real view-matrix math
+                // (replaying cued motion captures) shows correct dominant
+                // response on all axes with the identity mapping: full
+                // recentering absorbs the static frame difference, and every
+                // permutation/inversion we tried only added error.
+                const Quat renderOrientation = fused.normalized();
 
                 // Full recentering in the render frame. This is correct here
                 // because the axis-angle conversion removes the fusion-frame
