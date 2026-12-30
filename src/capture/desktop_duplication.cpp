@@ -868,18 +868,19 @@ void DesktopDuplication::consumePublishedFrame() {
             (unionBox.bottom - unionBox.top);
 
     // Three-tier upload decision. Per-rect boxes cost one driver call each
-    // (~15-40 us), so they only pay below a small count; a tight cluster of
-    // many rects is cheaper as one union box; everything else is a full
-    // upload. Periodic full uploads bound the risk of a silently dropped
-    // rect corrupting the persistent texture.
+    // (~15-40 us) plus a small staging copy, while a full upload stages all
+    // 8 MB through the CPU - so scattered rect sets stay per-rect well past
+    // the union threshold. Only a tight cluster earns the single union box;
+    // oversized or uncertain coverage degrades to full. Periodic full
+    // uploads bound the risk of a silently dropped rect corrupting the
+    // persistent texture.
     bool fullUpload = textureRecreated || anyOverflow || dimsMismatch ||
-        mergedCount == 0 || mergedCount > 64 ||
+        mergedCount == 0 || mergedCount > 32 ||
         partialSinceFull_ >= 240 ||
         changedArea * 2 > framePixels;
     bool unionUpload = false;
-    if (!fullUpload && mergedCount > 8) {
-        unionUpload = unionArea * 2 <= framePixels;
-        fullUpload = !unionUpload;
+    if (!fullUpload && mergedCount > 8 && unionArea * 2 <= framePixels) {
+        unionUpload = true;
     }
 
     if (fullUpload) {
