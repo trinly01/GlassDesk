@@ -24,6 +24,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include <windows.h>
 
@@ -32,6 +33,7 @@ namespace {
 using namespace glassdesk;
 
 std::atomic_bool g_quit = false;
+std::atomic_bool g_topologyChanged = false;
 bool g_displayChanged = false;
 
 // The IMU stream is a device state change that must be reliably stopped even
@@ -119,6 +121,35 @@ bool parseOptions(int argc, wchar_t* argv[], Options& options) {
         ++index;
     }
     return true;
+}
+
+// Compact fingerprint of the current display configuration: which outputs
+// are attached, where they sit in the virtual desktop, at what resolution
+// and rotation. Win32-only and sub-millisecond, so the watcher thread can
+// recompute it continuously at no measurable cost. Deliberately excludes
+// refresh rate and DPI, which do not affect capture or arrangement.
+inline std::string topologySignature() {
+    std::string signature;
+    DISPLAY_DEVICEW device{};
+    device.cb = sizeof(device);
+    for (DWORD index = 0; EnumDisplayDevicesW(nullptr, index, &device, 0); ++index) {
+        if ((device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) {
+            continue;
+        }
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        if (!EnumDisplaySettingsExW(device.DeviceName, ENUM_CURRENT_SETTINGS, &mode, 0)) {
+            continue;
+        }
+        char entry[192];
+        std::snprintf(entry, sizeof(entry), "%d:%d,%d-%ux%ux%u|",
+            static_cast<int>(index),
+            static_cast<int>(mode.dmPosition.x), static_cast<int>(mode.dmPosition.y),
+            static_cast<unsigned>(mode.dmPelsWidth), static_cast<unsigned>(mode.dmPelsHeight),
+            static_cast<unsigned>(mode.dmDisplayOrientation));
+        signature += entry;
+    }
+    return signature;
 }
 
 template <typename Predicate>
@@ -417,48 +448,63 @@ void run(const Options& options) {
         }
     }
 
-    // Capture sources in workspace order: source 0 is the primary panel.
+    // The workspace: capture sources keyed by output, the arranged panels,
+    // and the source-to-panel mapping. relayoutWorkspace() rebuilds this
+    // incrementally: outputs that survive a topology change keep their
+    // duplication objects (and their textures, so their panels never flash),
+    // only genuinely added or removed outputs create or destroy capture, and
+    // pure rearrangement costs nothing but the arrangement math. Resolution
+    // and rotation changes need no capture work at all - the mode change
+    // invalidates the duplication and the access-lost recovery recreates it.
     std::vector<CaptureSource> sources;
-    const auto addSource = [&](const std::wstring& deviceName) {
-        CaptureSource source;
-        source.deviceName = deviceName;
-        try {
-            source.duplication.initialize(target.device(), target.context(), deviceName);
-            std::wcout << L"capturing " << deviceName << L"\n";
-            sources.push_back(std::move(source));
-        } catch (const std::exception& error) {
-            std::cerr << "capture unavailable for one output: " << error.what() << "\n";
-        }
-    };
-    if (!virtualNames.empty()) {
+    std::vector<SpatialPanel> panelStorage;
+    std::vector<size_t> panelBySource;
+
+    const auto relayoutWorkspace = [&]() {
         // The glasses mirror the real workspace: every attached output except
-        // the glasses themselves is captured - physical monitors included -
-        // so the wall matches the topology the user already knows.
+        // the glasses themselves is captured - physical monitors included.
         const DxgiTopology liveTopology = enumerateDxgiTopology();
-        std::vector<std::wstring> captureNames;
-        for (const DxgiAdapterInfo& topoAdapter : liveTopology.adapters) {
-            for (const DxgiOutputInfo& candidate : topoAdapter.outputs) {
-                if (candidate.attachedToDesktop && candidate.deviceName != output->deviceName) {
-                    captureNames.push_back(candidate.deviceName);
+        std::vector<std::wstring> wantedNames;
+        if (!virtualNames.empty()) {
+            for (const DxgiAdapterInfo& topoAdapter : liveTopology.adapters) {
+                for (const DxgiOutputInfo& candidate : topoAdapter.outputs) {
+                    if (candidate.attachedToDesktop &&
+                        candidate.deviceName != output->deviceName) {
+                        wantedNames.push_back(candidate.deviceName);
+                    }
                 }
             }
+            std::ranges::sort(wantedNames);
+        } else if (captureOutput) {
+            wantedNames.push_back(captureOutput->deviceName);
         }
-        // Order: physical displays first in desktop x order, then virtuals,
-        // so the primary panel is the user's real main screen.
-        std::ranges::sort(captureNames);
-        for (const std::wstring& name : captureNames) {
-            addSource(name);
-        }
-    } else if (captureOutput) {
-        addSource(captureOutput->deviceName);
-    }
 
-    // Fill desktop geometry for topology-faithful placement. The topology is
-    // re-enumerated because attaching virtual outputs reshaped it.
-    if (!sources.empty()) {
-        const DxgiTopology geometryTopology = enumerateDxgiTopology();
+        // Incremental diff: move surviving sources over, create only new ones.
+        std::vector<CaptureSource> rebuilt;
+        for (const std::wstring& name : wantedNames) {
+            auto existing = std::find_if(sources.begin(), sources.end(),
+                [&](const CaptureSource& source) { return source.deviceName == name; });
+            if (existing != sources.end()) {
+                rebuilt.push_back(std::move(*existing));
+                continue;
+            }
+            CaptureSource source;
+            source.deviceName = name;
+            try {
+                source.duplication.initialize(target.device(), target.context(), name);
+                std::wcout << L"capturing " << name << L"\n";
+                rebuilt.push_back(std::move(source));
+            } catch (const std::exception& error) {
+                std::cerr << "capture unavailable for one output: " << error.what() << "\n";
+            }
+        }
+        // Anything left in sources was removed from the desktop; its
+        // duplication is destroyed with the vector.
+        sources = std::move(rebuilt);
+
+        // Refresh desktop geometry for topology-faithful placement.
         for (CaptureSource& source : sources) {
-            for (const DxgiAdapterInfo& geoAdapter : geometryTopology.adapters) {
+            for (const DxgiAdapterInfo& geoAdapter : liveTopology.adapters) {
                 for (const DxgiOutputInfo& info : geoAdapter.outputs) {
                     if (info.deviceName != source.deviceName || !info.attachedToDesktop) {
                         continue;
@@ -475,35 +521,74 @@ void run(const Options& options) {
                 }
             }
         }
-    }
 
-    // Topology-faithful arrangement: panels keep the desktop's left-to-right
-    // order and relative vertical offsets, so muscle memory from the physical
-    // setup transfers directly. Panel width scales with pixel width for
-    // uniform text density across differently sized monitors.
-    const size_t panelCount = sources.empty() ? 1 : sources.size();
-    std::vector<TopologyPanelInput> topoInputs(panelCount);
-    constexpr float kMetersPerPixel = 1.55f / 1920.0f;
-    for (size_t i = 0; i < sources.size(); ++i) {
-        TopologyPanelInput& input = topoInputs[i];
-        input.widthMeters = static_cast<float>(sources[i].pixelWidth) * kMetersPerPixel;
-        input.heightMeters = static_cast<float>(sources[i].pixelHeight) * kMetersPerPixel;
-        input.desktopCenterX = sources[i].desktopCenterX;
-        input.desktopCenterY = sources[i].desktopCenterY;
-        input.pixelWidth = sources[i].pixelWidth;
-        input.isPrimary = sources[i].isPrimary;
-    }
-    for (size_t i = 0; i < sources.size(); ++i) {
-        std::printf("topology: %ls center=(%.0f,%.0f) %ux%u%s\n",
-            sources[i].deviceName.c_str(), sources[i].desktopCenterX, sources[i].desktopCenterY,
-            sources[i].pixelWidth, sources[i].pixelHeight, sources[i].isPrimary ? " PRIMARY" : "");
-    }
-    std::vector<SpatialPanel> panelStorage = arrangeTopologyWall(topoInputs);
-    // arrangeTopologyWall returns one panel per source in source order.
-    std::vector<size_t> panelBySource(panelCount);
-    for (size_t i = 0; i < panelCount; ++i) {
-        panelBySource[i] = i;
-    }
+        const size_t panelCount = sources.empty() ? 1 : sources.size();
+        std::vector<TopologyPanelInput> topoInputs(panelCount);
+        constexpr float kMetersPerPixel = 1.55f / 1920.0f;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            TopologyPanelInput& input = topoInputs[i];
+            input.widthMeters = static_cast<float>(sources[i].pixelWidth) * kMetersPerPixel;
+            input.heightMeters = static_cast<float>(sources[i].pixelHeight) * kMetersPerPixel;
+            input.desktopCenterX = sources[i].desktopCenterX;
+            input.desktopCenterY = sources[i].desktopCenterY;
+            input.pixelWidth = sources[i].pixelWidth;
+            input.isPrimary = sources[i].isPrimary;
+        }
+        for (size_t i = 0; i < sources.size(); ++i) {
+            std::printf("topology: %ls center=(%.0f,%.0f) %ux%u%s\n",
+                sources[i].deviceName.c_str(), sources[i].desktopCenterX,
+                sources[i].desktopCenterY, sources[i].pixelWidth, sources[i].pixelHeight,
+                sources[i].isPrimary ? " PRIMARY" : "");
+        }
+        panelStorage = arrangeTopologyWall(topoInputs);
+        // arrangeTopologyWall returns one panel per source in source order.
+        panelBySource.assign(panelCount, 0);
+        for (size_t i = 0; i < panelCount; ++i) {
+            panelBySource[i] = i;
+        }
+    };
+    relayoutWorkspace();
+
+    // Topology watcher: polls the cheap win32 signature, debounces until the
+    // configuration is stable for 400 ms, then signals exactly once. Covers
+    // every kind of change uniformly - hotplug, removal, rearrangement,
+    // resolution, rotation, primary reassignment - because they all alter
+    // the signature. The polling itself is sub-millisecond win32 registry
+    // reads on a background thread: unmeasurable cost, no render-thread work.
+    std::thread topologyWatcher([]() {
+        std::string baseline = topologySignature();
+        while (!g_quit) {
+            Sleep(500);
+            std::string current = topologySignature();
+            if (current == baseline) {
+                continue;
+            }
+            // Display edits arrive as bursts; wait until the signature stops
+            // changing before committing to a rebuild.
+            for (;;) {
+                Sleep(400);
+                std::string settled = topologySignature();
+                if (settled == current) {
+                    break;
+                }
+                current = settled;
+            }
+            baseline = current;
+            g_topologyChanged = true;
+        }
+    });
+    // Joining on scope exit, exception paths included: a joinable thread
+    // destroyed means std::terminate. g_quit is already set on every exit
+    // path, so the watcher wakes within half a second and exits.
+    struct WatcherJoiner {
+        std::thread& thread;
+        ~WatcherJoiner() {
+            g_quit = true;
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } watcherJoiner{topologyWatcher};
 
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
@@ -590,6 +675,11 @@ void run(const Options& options) {
                 throw std::runtime_error("the glasses display changed or was disconnected");
             }
             target.setTiming(currentRefreshHz, options.latchMarginMs);
+        }
+
+        if (g_topologyChanged.exchange(false)) {
+            std::printf("display configuration changed; re-arranging the wall\n");
+            relayoutWorkspace();
         }
 
         // Capture polling is cheap and non-blocking, and must keep running
