@@ -1458,6 +1458,21 @@ void run(const Options& options) {
             !cursorChanged && seconds - lastActiveSeconds > 0.4;
         if (skipping) {
             ++idleSkips;
+            // A head-locked wall is never truly static content: the pose
+            // changes even when the desktop does not. VR compositors keep
+            // pose correction running at display rate for exactly this
+            // reason; here the pose is baked into each render, so starving
+            // renders to capture trickles freezes head tracking at ~4 Hz.
+            // Render at a reduced floor during idle instead - pose updates
+            // land within ~33 ms, real motion still wakes to full rate
+            // through the activity gates above, and skipping the remaining
+            // frames keeps most of the power saving. When tracking is
+            // absent the pose is frozen anyway, so the floor would only
+            // re-render identical frames and stays off.
+            if (!haveSample || seconds - lastRenderSeconds < 1.0 / 30.0) {
+                preciseSleepMs(4.0);
+                continue;
+            }
         }
 
         // Reporting runs on every loop iteration so it also covers fully idle
@@ -1480,10 +1495,6 @@ void run(const Options& options) {
             statsStart = seconds;
             statsFrames = 0;
             idleSkips = 0;
-        }
-        if (skipping) {
-            preciseSleepMs(4.0);
-            continue;
         }
         // A frame is about to be presented; any pending layout change has
         // now reached the screen.
