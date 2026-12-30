@@ -176,9 +176,12 @@ void SceneRenderer::render(
         Mat4::perspectiveFovLH(verticalFovRadians, width / height, 0.05f, 100.0f);
 
     for (const SpatialPanel& panel : panels) {
-        Mat4 world = Mat4::translation(panel.center);
-        world.m[0] = panel.widthMeters;
-        world.m[5] = panel.heightMeters;
+        Mat4 scale = Mat4::identity();
+        scale.m[0] = panel.widthMeters;
+        scale.m[5] = panel.heightMeters;
+        const Mat4 rotation = Mat4::fromQuaternion(
+            Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, panel.yawRadians));
+        const Mat4 world = scale * rotation * Mat4::translation(panel.center);
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
         checkHr(

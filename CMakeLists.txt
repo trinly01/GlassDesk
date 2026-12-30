@@ -28,6 +28,7 @@ add_library(glassdesk-core STATIC
 target_include_directories(glassdesk-core PUBLIC src)
 
 add_library(glassdesk-platform STATIC
+    src/display/virtual_display_backend.cpp
     src/hid/hid_device.cpp
     src/hid/hid_enumeration.cpp
     src/hid/xreal_device.cpp
@@ -66,4 +67,8 @@ include(CTest)
 if(BUILD_TESTING)
     add_test(NAME protocol COMMAND glassdesk-tests)
     add_test(NAME tracking COMMAND glassdesk-tracking-tests)
+    add_test(NAME layout COMMAND glassdesk-layout-tests)
 endif()
+
+add_executable(glassdesk-layout-tests tests/test_layout.cpp)
+target_link_libraries(glassdesk-layout-tests PRIVATE glassdesk-render)

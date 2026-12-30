@@ -15,6 +15,9 @@ struct SpatialPanel {
     Vec3 center{0, 0, 2.0f};
     float widthMeters = 1.6f;
     float heightMeters = 0.9f;
+    // Rotation about world +Y, so wall panels can face the eye when placed
+    // off-center. Zero means the panel faces -Z directly ahead.
+    float yawRadians = 0.0f;
     // Not owned. When null, the procedural test pattern is drawn.
     ID3D11ShaderResourceView* texture = nullptr;
     // Quarter turns that bring the texture upright.
