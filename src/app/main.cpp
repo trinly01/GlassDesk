@@ -31,6 +31,8 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <process.h>
+#include <io.h>
+#include <fcntl.h>
 
 namespace {
 
@@ -42,6 +44,10 @@ std::atomic_bool g_recenterRequested = false;
 // Tray interaction state. Plain values: the tray callback, the menu
 // commands and the render loop all run on the same thread.
 bool g_showTrayMenu = false;
+// The tray object and the live virtual count belong to the shell loop,
+// not one compositor activation: they survive plug/unplug cycles.
+glassdesk::TrayIcon g_tray;
+uint32_t g_virtualCount = 0;
 int g_pendingVirtualCount = -1;
 std::wstring g_exePath;
 bool g_displayChanged = false;
@@ -179,6 +185,8 @@ std::optional<DxgiOutputInfo> findOutput(const DxgiTopology& topology, Predicate
     return std::nullopt;
 }
 
+void launchDriverInstaller();
+
 LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_CLOSE:
@@ -204,6 +212,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         case kCmdStartWithWindows:
             setStartWithWindows(!startWithWindowsEnabled(), g_exePath);
+            return 0;
+        case kCmdInstallDriver:
+            launchDriverInstaller();
             return 0;
         default:
             if (LOWORD(wParam) >= kCmdVirtualCountBase &&
@@ -364,6 +375,92 @@ struct CaptureSource {
     bool isPrimary = false;
 };
 
+// The glasses vanished: the compositor unwinds back to the shell loop,
+// which parks until they return. Distinct from fatal errors so ordinary
+// unplug/plug cycling is cheap and silent.
+struct GlassesDisconnected {};
+
+// Lightweight XREAL-presence check for the park/activate decision. Win32-only
+// and sub-millisecond: the heavy DXGI topology probe would be wasted once or
+// twice per second while parked. Mirrors the EDTA/vendor heuristics of the
+// topology probe, and honors an explicit --output by matching that device.
+inline bool glassesPresent(const std::wstring& outputName) {
+    DISPLAY_DEVICEW device{};
+    device.cb = sizeof(device);
+    for (DWORD index = 0; EnumDisplayDevicesW(nullptr, index, &device, 0); ++index) {
+        if ((device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) {
+            continue;
+        }
+        if (!outputName.empty()) {
+            if (outputName == device.DeviceName) {
+                return true;
+            }
+            continue;
+        }
+        DISPLAY_DEVICEW monitor{};
+        monitor.cb = sizeof(monitor);
+        if (!EnumDisplayDevicesW(device.DeviceName, 0, &monitor, 0)) {
+            continue;
+        }
+        std::wstring combined = monitor.DeviceString;
+        combined += L"|";
+        combined += monitor.DeviceID;
+        combined += L"|";
+        combined += device.DeviceString;
+        for (wchar_t& ch : combined) {
+            ch = static_cast<wchar_t>(towlower(ch));
+        }
+        if (combined.find(L"xreal") != std::wstring::npos ||
+            combined.find(L"air 2 pro") != std::wstring::npos ||
+            combined.find(L"air2 pro") != std::wstring::npos ||
+            combined.find(L"mrg3132") != std::wstring::npos ||
+            combined.find(L"mrg3135") != std::wstring::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Never-shown window owning the tray icon. Independent of the compositor
+// window, which is created and destroyed per activation, so the indicator
+// persists across plug/unplug cycles.
+inline HWND createMessageWindow() {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = windowProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"GlassDeskShell";
+    RegisterClassW(&wc);
+    return CreateWindowExW(0, wc.lpszClassName, L"GlassDeskShell", WS_OVERLAPPED,
+        0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+}
+
+// Runs the bundled driver installer elevated. The script performs the full
+// remove-stale-and-reinstall flow, so this doubles as clean install and
+// repair. After the driver reshapes the topology the watcher rebuilds the
+// wall, and the forced reconcile converges the virtual count.
+void launchDriverInstaller() {
+    const size_t slash = g_exePath.find_last_of(L"\\");
+    const std::wstring exeDir = slash == std::wstring::npos ? L"." : g_exePath.substr(0, slash);
+    const std::wstring candidates[] = {
+        exeDir + L"\\scripts\\install-vdd.ps1",
+        exeDir + L"\\..\\scripts\\install-vdd.ps1",
+    };
+    for (const std::wstring& candidate : candidates) {
+        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        const std::wstring arguments =
+            L"-ExecutionPolicy Bypass -File \"" + candidate + L"\"";
+        const HINSTANCE result = ShellExecuteW(nullptr, L"runas", L"powershell.exe",
+            arguments.c_str(), nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32) {
+            std::cerr << "driver installer launch failed\n";
+        }
+        return;
+    }
+    std::cerr << "install-vdd.ps1 not found next to the executable\n";
+}
+
 // Detaches every GlassDesk-owned virtual display when the run ends, however
 // it ends. Windows migrates stranded windows back to the remaining displays
 // when an output leaves the desktop, so the user is never locked out.
@@ -402,7 +499,7 @@ void run(const Options& options) {
                                           : candidate.deviceName == options.outputName;
     });
     if (!output) {
-        throw std::runtime_error("no attached glasses output found; use --output");
+        throw GlassesDisconnected{};
     }
     const uint32_t width = static_cast<uint32_t>(output->desktopRight - output->desktopLeft);
     const uint32_t height = static_cast<uint32_t>(output->desktopBottom - output->desktopTop);
@@ -435,13 +532,6 @@ void run(const Options& options) {
     const HWND hwnd = createBorderlessWindow(
         output->desktopLeft, output->desktopTop, static_cast<int>(width), static_cast<int>(height));
     registerHotkeys();
-
-    TrayIcon tray;
-    {
-        HICON icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
-            MAKEINTRESOURCEW(101), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
-        tray.create(hwnd, icon, L"GlassDesk");
-    }
 
     D3D11PresentTarget target;
     target.initialize(adapter.Get(), hwnd, width, height);
@@ -548,7 +638,7 @@ void run(const Options& options) {
         }
     };
 
-    if (options.virtualCount > 0) {
+    if (g_virtualCount > 0) {
         for (const std::wstring& orphan : VirtualDisplayBackend::orphanedOutputs()) {
             std::wcerr << L"releasing orphaned virtual display " << orphan << L"\n";
             VirtualDisplayBackend::detach(orphan);
@@ -561,9 +651,8 @@ void run(const Options& options) {
             std::cerr << "no virtual display monitors available; is the driver "
                          "installed? (scripts/install-vdd.ps1)\n";
         }
-        reconcileVirtualDisplays(options.virtualCount);
+        reconcileVirtualDisplays(g_virtualCount);
     }
-    uint32_t virtualCount = options.virtualCount;
 
     // The workspace: capture sources keyed by output, the arranged panels,
     // and the source-to-panel mapping. relayoutWorkspace() rebuilds this
@@ -789,7 +878,7 @@ void run(const Options& options) {
             const uint32_t currentRefreshHz = refreshRateIfUnchanged(*output, width, height);
             if (currentRefreshHz == 0) {
                 // The window would otherwise cover another monitor.
-                throw std::runtime_error("the glasses display changed or was disconnected");
+                throw GlassesDisconnected{};
             }
             target.setTiming(currentRefreshHz, options.latchMarginMs);
         }
@@ -803,13 +892,13 @@ void run(const Options& options) {
         // here because the command state lives in this scope.
         if (g_showTrayMenu) {
             g_showTrayMenu = false;
-            tray.showMenu(virtualCount, startWithWindowsEnabled());
+            g_tray.showMenu(g_virtualCount, startWithWindowsEnabled());
         }
         if (g_pendingVirtualCount >= 0) {
             const uint32_t targetCount = static_cast<uint32_t>(g_pendingVirtualCount);
             g_pendingVirtualCount = -1;
-            if (targetCount != virtualCount) {
-                virtualCount = targetCount;
+            if (targetCount != g_virtualCount) {
+                g_virtualCount = targetCount;
                 AppSettings settings = loadSettings();
                 settings.virtualCount = targetCount;
                 saveSettings(settings);
@@ -1025,13 +1114,86 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
     }
     SetConsoleCtrlHandler(consoleControlHandler, TRUE);
 
-    try {
-        run(options);
-        return 0;
-    } catch (const std::exception& error) {
-        std::cerr << "GlassDesk stopped: " << error.what() << "\n";
-        return 1;
+    // The shell: a persistent tray indicator plus the activation loop. The
+    // tray lives on its own never-shown window, so it survives the
+    // compositor being created and torn down across plug/unplug cycles.
+    const HWND shellWindow = createMessageWindow();
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    HICON iconConnected = static_cast<HICON>(LoadImageW(
+        instance, MAKEINTRESOURCEW(101), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
+    HICON iconWaiting = static_cast<HICON>(LoadImageW(
+        instance, MAKEINTRESOURCEW(102), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
+    g_tray.create(shellWindow, iconWaiting, L"GlassDesk - waiting for glasses");
+    g_virtualCount = options.virtualCount;
+    bool trayShowsConnected = false;
+
+    std::printf("GlassDesk shell running. Tray icon active; plug in the glasses to start.\n");
+
+    // Rapid-failure guard: a compositor that keeps dying within seconds of
+    // starting is a bug or a broken machine state, not a hotplug cycle.
+    int rapidFailures = 0;
+    double failureWindowStart = 0.0;
+
+    while (!g_quit) {
+        if (!glassesPresent(options.outputName)) {
+            if (trayShowsConnected) {
+                trayShowsConnected = false;
+                g_tray.setStatus(iconWaiting, L"GlassDesk - waiting for glasses");
+            }
+            // Parked: keep the tray fully alive for a fraction of the cost
+            // of the render loop. Count changes persist and apply at the
+            // next activation; recenter is meaningless without a wall.
+            MSG parked{};
+            while (PeekMessageW(&parked, nullptr, 0, 0, PM_REMOVE)) {
+                DispatchMessageW(&parked);
+            }
+            if (g_showTrayMenu) {
+                g_showTrayMenu = false;
+                g_tray.showMenu(g_virtualCount, startWithWindowsEnabled());
+            }
+            if (g_pendingVirtualCount >= 0) {
+                const uint32_t targetCount = static_cast<uint32_t>(g_pendingVirtualCount);
+                g_pendingVirtualCount = -1;
+                g_virtualCount = targetCount;
+                AppSettings settings = loadSettings();
+                settings.virtualCount = targetCount;
+                saveSettings(settings);
+            }
+            g_recenterRequested = false;
+            Sleep(150);
+            continue;
+        }
+
+        if (!trayShowsConnected) {
+            trayShowsConnected = true;
+            g_tray.setStatus(iconConnected, L"GlassDesk - glasses connected");
+        }
+        const double activatedAt = static_cast<double>(GetTickCount64()) / 1000.0;
+        try {
+            run(options);
+            break;  // clean return: quit was requested
+        } catch (const GlassesDisconnected&) {
+            std::printf("glasses disconnected; parking\n");
+            continue;
+        } catch (const std::exception& error) {
+            std::cerr << "compositor stopped: " << error.what() << "\n";
+            const double now = static_cast<double>(GetTickCount64()) / 1000.0;
+            const bool rapid = now - activatedAt < 10.0;
+            if (now - failureWindowStart > 60.0) {
+                failureWindowStart = now;
+                rapidFailures = 0;
+            }
+            if (rapid) {
+                ++rapidFailures;
+            }
+            if (rapidFailures >= 3) {
+                std::cerr << "compositor keeps failing; stopping. See the log.\n";
+                return 1;
+            }
+            Sleep(1000);
+        }
     }
+    return 0;
 }
 
 // The product is a background tray application: WINDOWS subsystem, so no
@@ -1053,9 +1215,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         freopen_s(&unused, "CONOUT$", "w", stdout);
         freopen_s(&unused, "CONOUT$", "w", stderr);
     } else if (!wantsConsole) {
-        FILE* unused = nullptr;
-        _wfreopen_s(&unused, (glassdesk::settingsDirectory() + L"\\glassdesk.log").c_str(), L"w", stdout);
-        _wfreopen_s(&unused, (glassdesk::settingsDirectory() + L"\\glassdesk.log").c_str(), L"a", stderr);
+        // The log must be readable while the compositor is alive - a log
+        // that locks out readers is useless for diagnosing a running system.
+        // CRT freopen opens without read sharing, so the file is opened with
+        // FILE_SHARE_READ explicitly and welded onto stdout/stderr handles.
+        const std::wstring logPath = glassdesk::settingsDirectory() + L"\\glassdesk.log";
+        const HANDLE logHandle = CreateFileW(logPath.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (logHandle != INVALID_HANDLE_VALUE) {
+            const int logFd = _open_osfhandle(reinterpret_cast<intptr_t>(logHandle), _O_TEXT);
+            if (logFd >= 0) {
+                _dup2(logFd, _fileno(stdout));
+                _dup2(logFd, _fileno(stderr));
+                _close(logFd);
+            }
+        }
     }
     // The compositor is long-running and usually inspected while alive:
     // line-buffer both streams so the log is meaningful in real time
