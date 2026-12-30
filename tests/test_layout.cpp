@@ -91,6 +91,85 @@ int main() {
         expect(angle1 - angle0 >= 2.0f * halfAngle - 1e-4f, "panels do not overlap");
     }
 
+    // Topology arrangement: the flagged primary sits dead-center at eye
+    // level regardless of where it falls in the desktop strip.
+    {
+        // Three side-by-side 1920x1080 desktops; the middle one is primary.
+        TopologyPanelInput inputs[3];
+        for (int i = 0; i < 3; ++i) {
+            inputs[i].widthMeters = 1.55f;
+            inputs[i].heightMeters = 0.87f;
+            inputs[i].pixelWidth = 1920;
+            inputs[i].desktopCenterX = 960.0f + static_cast<float>(i) * 1920.0f;
+            inputs[i].desktopCenterY = 540.0f;
+        }
+        inputs[1].isPrimary = true;
+        const auto panels = arrangeTopologyWall(inputs, {2.2f, 0.015f});
+        expect(panels.size() == 3, "topology trio count");
+        expect(std::fabs(panels[1].center.x) < 1e-6f, "primary centered in x");
+        expect(std::fabs(panels[1].center.z - 2.2f) < 1e-4f, "primary at wall distance");
+        expect(std::fabs(panels[1].center.y) < 1e-6f, "primary at eye level");
+        expect(std::fabs(panels[1].yawRadians) < 1e-6f, "primary faces forward");
+        expect(panels[0].center.x < panels[1].center.x &&
+                   panels[2].center.x > panels[1].center.x,
+            "desktop x order preserved around primary");
+    }
+
+    // Primary at the left edge of the desktop: every other panel must land
+    // to its right, nothing crosses ahead of the user.
+    {
+        TopologyPanelInput inputs[3];
+        for (int i = 0; i < 3; ++i) {
+            inputs[i].widthMeters = 1.55f;
+            inputs[i].heightMeters = 0.87f;
+            inputs[i].pixelWidth = 1920;
+            inputs[i].desktopCenterX = 960.0f + static_cast<float>(i) * 1920.0f;
+            inputs[i].desktopCenterY = 540.0f;
+        }
+        inputs[0].isPrimary = true;
+        const auto panels = arrangeTopologyWall(inputs, {2.2f, 0.015f});
+        expect(std::fabs(panels[0].center.x) < 1e-6f, "edge primary centered");
+        expect(panels[1].center.x > 0.0f && panels[2].center.x > panels[1].center.x,
+            "panels right of edge primary in order");
+    }
+
+    // Vertical topology: a monitor below the primary in Windows sits lower
+    // in the glasses by the desktop pixel offset scaled to meters.
+    {
+        TopologyPanelInput inputs[2];
+        for (int i = 0; i < 2; ++i) {
+            inputs[i].widthMeters = 1.55f;
+            inputs[i].heightMeters = 0.87f;
+            inputs[i].pixelWidth = 1920;
+            inputs[i].desktopCenterX = 960.0f;
+            inputs[i].desktopCenterY = 540.0f;
+        }
+        inputs[0].isPrimary = true;
+        // Second monitor 1080 px below the primary in the virtual desktop.
+        inputs[1].desktopCenterY = 540.0f + 1080.0f;
+        inputs[1].desktopCenterX = 960.0f + 100.0f; // slight x offset so it tiles
+        const auto panels = arrangeTopologyWall(inputs, {2.2f, 0.015f});
+        const float metersPerPixel = 1.55f / 1920.0f;
+        expect(std::fabs(panels[1].center.y - (-1080.0f * metersPerPixel)) < 1e-3f,
+            "monitor below primary appears below in world");
+    }
+
+    // No primary flagged (e.g. primary is the glasses themselves): the
+    // middle panel anchors instead of crashing or scattering the wall.
+    {
+        TopologyPanelInput inputs[3];
+        for (int i = 0; i < 3; ++i) {
+            inputs[i].widthMeters = 1.55f;
+            inputs[i].heightMeters = 0.87f;
+            inputs[i].pixelWidth = 1920;
+            inputs[i].desktopCenterX = 960.0f + static_cast<float>(i) * 1920.0f;
+            inputs[i].desktopCenterY = 540.0f;
+        }
+        const auto panels = arrangeTopologyWall(inputs, {2.2f, 0.015f});
+        expect(panels.size() == 3, "fallback trio count");
+        expect(std::fabs(panels[1].center.x) < 1e-6f, "middle panel anchors fallback");
+    }
+
     if (failures == 0) {
         std::printf("layout tests passed\n");
     }
