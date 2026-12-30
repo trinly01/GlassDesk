@@ -671,17 +671,6 @@ public:
     bool owns(const std::wstring& name) const {
         return std::find(attached_.begin(), attached_.end(), name) != attached_.end();
     }
-    // Detaches one owned output now instead of at exit, e.g. when the user
-    // reduces the virtual monitor count from the tray.
-    void release(const std::wstring& name) {
-        const auto it = std::find(attached_.begin(), attached_.end(), name);
-        if (it == attached_.end()) {
-            return;
-        }
-        VirtualDisplayBackend::detach(name);
-        VirtualDisplayBackend::unmarkOwned(name);
-        attached_.erase(it);
-    }
     // Drops tracking and the ownership marker without touching the
     // display: used when the detach was already staged and committed by a
     // batched applyChanges().
