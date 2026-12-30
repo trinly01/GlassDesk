@@ -1,0 +1,3 @@
+// Application icon for the tray, the window, and the exe itself.
+#define IDI_GLASSDESK 101
+IDI_GLASSDESK ICON "..\\..\\assets\\glassdesk.ico"

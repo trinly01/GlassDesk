@@ -13,6 +13,8 @@
 #include "render/wall_layout.h"
 #include "tracking/imu_tracker.h"
 #include "tracking/view_orientation.h"
+#include "ui/tray_icon.h"
+#include "app/settings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +29,8 @@
 #include <thread>
 
 #include <windows.h>
+#include <shellapi.h>
+#include <process.h>
 
 namespace {
 
@@ -34,6 +38,12 @@ using namespace glassdesk;
 
 std::atomic_bool g_quit = false;
 std::atomic_bool g_topologyChanged = false;
+std::atomic_bool g_recenterRequested = false;
+// Tray interaction state. Plain values: the tray callback, the menu
+// commands and the render loop all run on the same thread.
+bool g_showTrayMenu = false;
+int g_pendingVirtualCount = -1;
+std::wstring g_exePath;
 bool g_displayChanged = false;
 
 // The IMU stream is a device state change that must be reliably stopped even
@@ -52,6 +62,7 @@ struct Options {
     std::wstring outputName;   // empty: auto-detect XREAL output
     std::wstring captureName;  // empty: auto-pick
     uint32_t virtualCount = 0;  // nonzero: attach this many virtual displays
+    bool virtualCountSet = false;  // false: take the count from saved settings
     bool noCapture = false;
     bool noTracking = false;
     bool record = false;
@@ -77,6 +88,7 @@ void printUsage() {
         L"  --fov-deg N             vertical field of view in degrees (default 23.5)\n"
         L"  --predict-ms N          extra prediction past pipeline latency in ms (default 0)\n"
         L"  --latch-margin-ms N     head-pose sampling time before vertical blank (default 5)\n"
+        L"  --console               attach to the parent terminal for logs\n"
         L"  --help                  show this help\n"
         L"\n"
         L"Hotkeys (work from any app):\n"
@@ -92,6 +104,8 @@ bool parseOptions(int argc, wchar_t* argv[], Options& options) {
         if (arg == L"--help" || arg == L"-h" || arg == L"/?") {
             options.help = true;
             continue;
+        } else if (arg == L"--console") {
+            continue;  // consumed by the entry point before parsing
         } else if (arg == L"--no-capture") {
             options.noCapture = true;
             continue;
@@ -108,6 +122,7 @@ bool parseOptions(int argc, wchar_t* argv[], Options& options) {
             options.captureName = value;
         } else if (arg == L"--virtual") {
             options.virtualCount = static_cast<uint32_t>(_wtoi(value));
+            options.virtualCountSet = true;
         } else if (arg == L"--fov-deg") {
             options.verticalFovDeg = static_cast<float>(_wtof(value));
         } else if (arg == L"--predict-ms") {
@@ -172,6 +187,34 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_DISPLAYCHANGE:
         g_displayChanged = true;
         return 0;
+    case kTrayMessage:
+        if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
+            // The menu is shown from the render loop, where the current
+            // virtual count and autostart state live.
+            g_showTrayMenu = true;
+        }
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case kCmdRecenter:
+            g_recenterRequested = true;
+            return 0;
+        case kCmdQuit:
+            g_quit = true;
+            return 0;
+        case kCmdStartWithWindows:
+            setStartWithWindows(!startWithWindowsEnabled(), g_exePath);
+            return 0;
+        default:
+            if (LOWORD(wParam) >= kCmdVirtualCountBase &&
+                LOWORD(wParam) <= kCmdVirtualCountBase + 3) {
+                g_pendingVirtualCount =
+                    static_cast<int>(LOWORD(wParam)) - static_cast<int>(kCmdVirtualCountBase);
+                return 0;
+            }
+            break;
+        }
+        return DefWindowProcW(hwnd, message, wParam, lParam);
     default:
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
@@ -333,6 +376,20 @@ public:
         }
     }
     void add(const std::wstring& name) { attached_.push_back(name); }
+    bool owns(const std::wstring& name) const {
+        return std::find(attached_.begin(), attached_.end(), name) != attached_.end();
+    }
+    // Detaches one owned output now instead of at exit, e.g. when the user
+    // reduces the virtual monitor count from the tray.
+    void release(const std::wstring& name) {
+        const auto it = std::find(attached_.begin(), attached_.end(), name);
+        if (it == attached_.end()) {
+            return;
+        }
+        VirtualDisplayBackend::detach(name);
+        VirtualDisplayBackend::unmarkOwned(name);
+        attached_.erase(it);
+    }
 
 private:
     std::vector<std::wstring> attached_;
@@ -379,6 +436,13 @@ void run(const Options& options) {
         output->desktopLeft, output->desktopTop, static_cast<int>(width), static_cast<int>(height));
     registerHotkeys();
 
+    TrayIcon tray;
+    {
+        HICON icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
+            MAKEINTRESOURCEW(101), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
+        tray.create(hwnd, icon, L"GlassDesk");
+    }
+
     D3D11PresentTarget target;
     target.initialize(adapter.Get(), hwnd, width, height);
     target.setTiming(refreshHz, options.latchMarginMs);
@@ -402,51 +466,104 @@ void run(const Options& options) {
         }
     }
 
-    // Virtual mode: attach GlassDesk-owned virtual displays before capture
-    // setup. Orphans from a crashed previous run are released first, so
+    // Virtual mode: GlassDesk manages a target number of virtual displays.
+    // Orphans from a crashed previous run are released once at startup, so
     // restarting never accumulates invisible desktops.
     VirtualDisplayGuard virtualGuard;
     std::vector<std::wstring> virtualNames;
+
+    // Brings the attached virtual-display set to targetCount: adopts outputs
+    // already in the desktop, attaches more when short, and releases owned
+    // extras when the user lowers the count from the tray. Runs at startup
+    // and whenever the tray menu changes the count; the topology watcher
+    // picks up the resulting desktop changes and re-arranges the wall.
+    const auto reconcileVirtualDisplays = [&](uint32_t targetCount) {
+        if (targetCount == 0 && virtualNames.empty()) {
+            return;
+        }
+        // Release owned extras first, highest device numbers first.
+        for (;;) {
+            const auto outputs = VirtualDisplayBackend::enumerateOutputs();
+            std::vector<VirtualOutputInfo> attached;
+            for (const VirtualOutputInfo& info : outputs) {
+                if (info.attachedToDesktop) {
+                    attached.push_back(info);
+                }
+            }
+            if (attached.size() <= targetCount) {
+                break;
+            }
+            // Prefer releasing displays this process owns; but the tray
+            // count is explicit user intent, so unattributed extras go too -
+            // highest device numbers first, keeping the arrangement stable.
+            auto victim = std::find_if(attached.rbegin(), attached.rend(),
+                [&](const VirtualOutputInfo& info) { return virtualGuard.owns(info.deviceName); });
+            if (victim == attached.rend()) {
+                victim = std::find_if(attached.rbegin(), attached.rend(),
+                    [](const VirtualOutputInfo&) { return true; });
+            }
+            const std::wstring name = victim->deviceName;
+            std::wcout << L"releasing virtual display " << name << L"\n";
+            if (virtualGuard.owns(name)) {
+                virtualGuard.release(name);
+            } else {
+                VirtualDisplayBackend::detach(name);
+            }
+        }
+        // Attach or adopt until the target is met.
+        int32_t x = VirtualDisplayBackend::freeDesktopX();
+        for (;;) {
+            const auto outputs = VirtualDisplayBackend::enumerateOutputs();
+            size_t attachedCount = 0;
+            for (const VirtualOutputInfo& info : outputs) {
+                if (info.attachedToDesktop) {
+                    ++attachedCount;
+                }
+            }
+            if (attachedCount >= targetCount) {
+                break;
+            }
+            const auto candidate = std::find_if(outputs.begin(), outputs.end(),
+                [](const VirtualOutputInfo& info) {
+                    return info.monitorConnected && !info.attachedToDesktop;
+                });
+            if (candidate == outputs.end()) {
+                break;
+            }
+            if (!VirtualDisplayBackend::attach(candidate->deviceName, 1920, 1080, 120, x, 0)) {
+                std::wcerr << L"failed to attach " << candidate->deviceName << L"\n";
+                break;
+            }
+            VirtualDisplayBackend::markOwned(candidate->deviceName);
+            virtualGuard.add(candidate->deviceName);
+            std::wcout << L"attached virtual display " << candidate->deviceName << L"\n";
+            x += 1920;
+        }
+        // Refresh the name list from reality.
+        virtualNames.clear();
+        for (const VirtualOutputInfo& info : VirtualDisplayBackend::enumerateOutputs()) {
+            if (info.attachedToDesktop) {
+                virtualNames.push_back(info.deviceName);
+            }
+        }
+    };
+
     if (options.virtualCount > 0) {
         for (const std::wstring& orphan : VirtualDisplayBackend::orphanedOutputs()) {
             std::wcerr << L"releasing orphaned virtual display " << orphan << L"\n";
             VirtualDisplayBackend::detach(orphan);
             VirtualDisplayBackend::unmarkOwned(orphan);
         }
-        const auto virtualOutputs = VirtualDisplayBackend::enumerateOutputs();
-        const bool anyConnected = std::ranges::any_of(virtualOutputs,
+        const auto initialOutputs = VirtualDisplayBackend::enumerateOutputs();
+        const bool anyConnected = std::ranges::any_of(initialOutputs,
             [](const VirtualOutputInfo& info) { return info.monitorConnected; });
         if (!anyConnected) {
             std::cerr << "no virtual display monitors available; is the driver "
                          "installed? (scripts/install-vdd.ps1)\n";
         }
-        int32_t x = VirtualDisplayBackend::freeDesktopX();
-        for (const VirtualOutputInfo& info : virtualOutputs) {
-            if (virtualNames.size() >= options.virtualCount) {
-                break;
-            }
-            if (!info.monitorConnected) {
-                continue;
-            }
-            if (info.attachedToDesktop) {
-                // Already part of the desktop: adopt it as a capture source
-                // without taking ownership. It stays attached when GlassDesk
-                // exits, so a workspace the user arranged persists.
-                virtualNames.push_back(info.deviceName);
-                std::wcout << L"using attached virtual display " << info.deviceName << L"\n";
-                continue;
-            }
-            if (!VirtualDisplayBackend::attach(info.deviceName, 1920, 1080, 120, x, 0)) {
-                std::wcerr << L"failed to attach " << info.deviceName << L"\n";
-                continue;
-            }
-            VirtualDisplayBackend::markOwned(info.deviceName);
-            virtualGuard.add(info.deviceName);
-            virtualNames.push_back(info.deviceName);
-            std::wcout << L"attached virtual display " << info.deviceName << L"\n";
-            x += 1920;
-        }
+        reconcileVirtualDisplays(options.virtualCount);
     }
+    uint32_t virtualCount = options.virtualCount;
 
     // The workspace: capture sources keyed by output, the arranged panels,
     // and the source-to-panel mapping. relayoutWorkspace() rebuilds this
@@ -682,6 +799,29 @@ void run(const Options& options) {
             relayoutWorkspace();
         }
 
+        // Tray requests, all cheap flag handoffs. The menu itself is built
+        // here because the command state lives in this scope.
+        if (g_showTrayMenu) {
+            g_showTrayMenu = false;
+            tray.showMenu(virtualCount, startWithWindowsEnabled());
+        }
+        if (g_pendingVirtualCount >= 0) {
+            const uint32_t targetCount = static_cast<uint32_t>(g_pendingVirtualCount);
+            g_pendingVirtualCount = -1;
+            if (targetCount != virtualCount) {
+                virtualCount = targetCount;
+                AppSettings settings = loadSettings();
+                settings.virtualCount = targetCount;
+                saveSettings(settings);
+                // Attaching or detaching reshapes the desktop; the topology
+                // watcher notices and rebuilds capture once it settles.
+                reconcileVirtualDisplays(targetCount);
+            }
+        }
+        if (g_recenterRequested.exchange(false)) {
+            recenter = true;
+        }
+
         // Capture polling is cheap and non-blocking, and must keep running
         // even while idle or new desktop frames would never be noticed.
         for (size_t i = 0; i < sources.size(); ++i) {
@@ -855,16 +995,25 @@ void run(const Options& options) {
 
 } // namespace
 
-int wmain(int argc, wchar_t* argv[]) {
+int glassdeskMain(int argc, wchar_t* argv[]) {
     // Physical-pixel coordinates are required: DXGI output rectangles are in
     // physical pixels, and DPI virtualization would move/scale the window off
     // the glasses on mixed-scaling systems like this handheld (150% internal).
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    g_exePath = exePath;
+
     Options options;
     if (!parseOptions(argc, argv, options) || options.help) {
         printUsage();
         return options.help ? 0 : 1;
+    }
+    // Command line wins over the persisted tray setting; with no explicit
+    // flag the saved count rules, so the tray menu is the one control surface.
+    if (!options.virtualCountSet) {
+        options.virtualCount = loadSettings().virtualCount;
     }
 
     // Two instances would fight over the glasses display and the IMU. The
@@ -883,4 +1032,38 @@ int wmain(int argc, wchar_t* argv[]) {
         std::cerr << "GlassDesk stopped: " << error.what() << "\n";
         return 1;
     }
+}
+
+// The product is a background tray application: WINDOWS subsystem, so no
+// console window ever flashes when launched from Explorer or autostart.
+// --console reattaches to the parent terminal for development; otherwise
+// diagnostics go to the log file in the data directory.
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+
+    bool wantsConsole = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::wstring(argv[i]) == L"--console") {
+            wantsConsole = true;
+        }
+    }
+    if (wantsConsole && AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE* unused = nullptr;
+        freopen_s(&unused, "CONOUT$", "w", stdout);
+        freopen_s(&unused, "CONOUT$", "w", stderr);
+    } else if (!wantsConsole) {
+        FILE* unused = nullptr;
+        _wfreopen_s(&unused, (glassdesk::settingsDirectory() + L"\\glassdesk.log").c_str(), L"w", stdout);
+        _wfreopen_s(&unused, (glassdesk::settingsDirectory() + L"\\glassdesk.log").c_str(), L"a", stderr);
+    }
+    // The compositor is long-running and usually inspected while alive:
+    // line-buffer both streams so the log is meaningful in real time
+    // instead of everything sitting in the CRT buffer until exit.
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+
+    const int result = glassdeskMain(argc, argv);
+    LocalFree(argv);
+    return result;
 }

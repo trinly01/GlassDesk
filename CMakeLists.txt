@@ -51,8 +51,8 @@ target_link_libraries(glassdesk-render PUBLIC glassdesk-platform PRIVATE d3d11 d
 add_executable(glassdesk-probe src/probe/main.cpp)
 target_link_libraries(glassdesk-probe PRIVATE glassdesk-platform)
 
-add_executable(glassdesk src/app/main.cpp)
-target_link_libraries(glassdesk PRIVATE glassdesk-render)
+add_executable(glassdesk WIN32 src/app/main.cpp src/app/glassdesk.rc)
+target_link_libraries(glassdesk PRIVATE glassdesk-render shell32)
 
 add_executable(glassdesk-imudump src/app/imu_dump.cpp)
 target_link_libraries(glassdesk-imudump PRIVATE glassdesk-render)
