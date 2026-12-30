@@ -281,6 +281,13 @@ private:
 struct CaptureSource {
     DesktopDuplication duplication;
     std::wstring deviceName;
+    // Output geometry in the Windows virtual desktop, for topology-faithful
+    // wall placement. Filled after capture initialization.
+    float desktopCenterX = 0.0f;
+    float desktopCenterY = 0.0f;
+    uint32_t pixelWidth = 1920;
+    uint32_t pixelHeight = 1080;
+    bool isPrimary = false;
 };
 
 // Detaches every GlassDesk-owned virtual display when the run ends, however
@@ -424,35 +431,73 @@ void run(const Options& options) {
         }
     };
     if (!virtualNames.empty()) {
-        for (const std::wstring& name : virtualNames) {
+        // The glasses mirror the real workspace: every attached output except
+        // the glasses themselves is captured - physical monitors included -
+        // so the wall matches the topology the user already knows.
+        const DxgiTopology liveTopology = enumerateDxgiTopology();
+        std::vector<std::wstring> captureNames;
+        for (const DxgiAdapterInfo& topoAdapter : liveTopology.adapters) {
+            for (const DxgiOutputInfo& candidate : topoAdapter.outputs) {
+                if (candidate.attachedToDesktop && candidate.deviceName != output->deviceName) {
+                    captureNames.push_back(candidate.deviceName);
+                }
+            }
+        }
+        // Order: physical displays first in desktop x order, then virtuals,
+        // so the primary panel is the user's real main screen.
+        std::ranges::sort(captureNames);
+        for (const std::wstring& name : captureNames) {
             addSource(name);
         }
     } else if (captureOutput) {
         addSource(captureOutput->deviceName);
     }
 
-    // Wall order left-to-right: the primary source sits in the center slot,
-    // later sources alternate right and left around it.
-    std::vector<size_t> wallOrder;
+    // Fill desktop geometry for topology-faithful placement. The topology is
+    // re-enumerated because attaching virtual outputs reshaped it.
     if (!sources.empty()) {
-        wallOrder.push_back(0);
-        for (size_t i = 1; i < sources.size(); ++i) {
-            if (i % 2 == 1) {
-                wallOrder.push_back(i);
-            } else {
-                wallOrder.insert(wallOrder.begin(), i);
+        const DxgiTopology geometryTopology = enumerateDxgiTopology();
+        for (CaptureSource& source : sources) {
+            for (const DxgiAdapterInfo& geoAdapter : geometryTopology.adapters) {
+                for (const DxgiOutputInfo& info : geoAdapter.outputs) {
+                    if (info.deviceName != source.deviceName || !info.attachedToDesktop) {
+                        continue;
+                    }
+                    source.desktopCenterX =
+                        static_cast<float>(info.desktopLeft + info.desktopRight) * 0.5f;
+                    source.desktopCenterY =
+                        static_cast<float>(info.desktopTop + info.desktopBottom) * 0.5f;
+                    source.pixelWidth =
+                        static_cast<uint32_t>(info.desktopRight - info.desktopLeft);
+                    source.pixelHeight =
+                        static_cast<uint32_t>(info.desktopBottom - info.desktopTop);
+                    source.isPrimary = info.desktopLeft == 0 && info.desktopTop == 0;
+                }
             }
         }
     }
-    // With no capture at all there is still one central panel, so the
-    // procedural test pattern keeps its role as the fallback visual.
-    const size_t panelCount = wallOrder.empty() ? 1 : wallOrder.size();
-    std::vector<std::pair<float, float>> sizes(panelCount, {1.55f, 0.87f});
-    std::vector<SpatialPanel> panelStorage = arrangeCurvedWall(sizes);
-    // panelBySource[sourceIndex] indexes panelStorage.
-    std::vector<size_t> panelBySource(sources.size());
-    for (size_t slot = 0; slot < wallOrder.size(); ++slot) {
-        panelBySource[wallOrder[slot]] = slot;
+
+    // Topology-faithful arrangement: panels keep the desktop's left-to-right
+    // order and relative vertical offsets, so muscle memory from the physical
+    // setup transfers directly. Panel width scales with pixel width for
+    // uniform text density across differently sized monitors.
+    const size_t panelCount = sources.empty() ? 1 : sources.size();
+    std::vector<TopologyPanelInput> topoInputs(panelCount);
+    constexpr float kMetersPerPixel = 1.55f / 1920.0f;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        TopologyPanelInput& input = topoInputs[i];
+        input.widthMeters = static_cast<float>(sources[i].pixelWidth) * kMetersPerPixel;
+        input.heightMeters = static_cast<float>(sources[i].pixelHeight) * kMetersPerPixel;
+        input.desktopCenterX = sources[i].desktopCenterX;
+        input.desktopCenterY = sources[i].desktopCenterY;
+        input.pixelWidth = sources[i].pixelWidth;
+        input.isPrimary = sources[i].isPrimary;
+    }
+    std::vector<SpatialPanel> panelStorage = arrangeTopologyWall(topoInputs);
+    // arrangeTopologyWall returns one panel per source in source order.
+    std::vector<size_t> panelBySource(panelCount);
+    for (size_t i = 0; i < panelCount; ++i) {
+        panelBySource[i] = i;
     }
 
     LARGE_INTEGER frequency{};
@@ -614,6 +659,7 @@ void run(const Options& options) {
                 static_cast<unsigned long long>(stats.sensorPackets),
                 static_cast<unsigned long long>(stats.deviceTimestampGaps),
                 static_cast<unsigned long long>(totalCaptured()));
+            std::fflush(stdout);
             statsStart = seconds;
             statsFrames = 0;
             idleSkips = 0;
