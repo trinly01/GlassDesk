@@ -82,12 +82,11 @@ struct TopologyPanelInput {
     bool isPrimary = false;
 };
 
-// Arranges panels so the wall mirrors the real display topology: horizontal
-// order follows the desktop x order with edge-to-edge tiling (exactly right
-// for the common contiguous monitor strip), and vertical offsets reproduce
-// the desktop y offsets at the same meters-per-pixel density as the panel
-// sizes, so a monitor that sits below another in Windows also sits below it
-// in the glasses. Returns one panel per input, in input order.
+// Arranges panels so the wall mirrors the real display topology: positions
+// reproduce the desktop arrangement around the primary display, which is
+// anchored dead-center ahead of the eye. Horizontal neighbors stay
+// edge-to-edge and a monitor below the primary in Windows also sits below
+// it in the glasses. Returns one panel per input, in input order.
 inline std::vector<SpatialPanel> arrangeTopologyWall(
     std::span<const TopologyPanelInput> inputs,
     const WallLayoutParams& params = {}) {
@@ -109,35 +108,15 @@ inline std::vector<SpatialPanel> arrangeTopologyWall(
 
     // The primary display anchors the wall at the forward axis. When no input
     // is flagged (e.g. the primary is the glasses themselves, which are never
-    // captured), the middle panel of the strip takes the role.
-    size_t primarySlot = order.size() / 2;
-    for (size_t slot = 0; slot < order.size(); ++slot) {
-        if (inputs[order[slot]].isPrimary) {
-            primarySlot = slot;
+    // captured), the centermost input takes the role.
+    size_t primaryIndex = order[order.size() / 2];
+    for (size_t index : order) {
+        if (inputs[index].isPrimary) {
+            primaryIndex = index;
             break;
         }
     }
-    const TopologyPanelInput& primary = inputs[order[primarySlot]];
-
-    // Angular half-width of each panel in wall order.
-    std::vector<float> halfWidths(inputs.size());
-    for (size_t slot = 0; slot < order.size(); ++slot) {
-        halfWidths[slot] =
-            std::atan((inputs[order[slot]].widthMeters * 0.5f) / d);
-    }
-
-    // Center angles: primary at zero, tiled edge-to-edge outward in both
-    // directions. Desktop x order maps to increasing angle (left to right).
-    std::vector<float> centers(order.size());
-    centers[primarySlot] = 0.0f;
-    for (size_t slot = primarySlot + 1; slot < order.size(); ++slot) {
-        centers[slot] = centers[slot - 1] + halfWidths[slot - 1] +
-            params.gapRadians + halfWidths[slot];
-    }
-    for (size_t step = primarySlot; step-- > 0;) {
-        centers[step] = centers[step + 1] - halfWidths[step + 1] -
-            params.gapRadians - halfWidths[step];
-    }
+    const TopologyPanelInput& primary = inputs[primaryIndex];
 
     // Meters per desktop pixel, assuming uniform text density: a 1920 px
     // panel spans its width in meters, so offsets in desktop pixels scale by
@@ -145,21 +124,27 @@ inline std::vector<SpatialPanel> arrangeTopologyWall(
     const float metersPerPixel =
         primary.widthMeters / static_cast<float>(primary.pixelWidth);
 
-    for (size_t slot = 0; slot < order.size(); ++slot) {
-        const size_t index = order[slot];
+    // Faithful 2D mapping: each panel's desktop offset from the primary
+    // becomes its wall offset. Horizontal pixel offsets map to cylinder arc
+    // length (angle = arc / radius), which keeps horizontally adjacent
+    // monitors edge-to-edge at any position on the wall; vertical offsets
+    // stay linear. A monitor below the primary in Windows therefore appears
+    // below it in the glasses at the correct horizontal angle, instead of
+    // being forced into a horizontal strip the way pure left-to-right tiling
+    // would arrange it.
+    for (size_t index = 0; index < inputs.size(); ++index) {
         const TopologyPanelInput& input = inputs[index];
-        const float center = centers[slot];
+        const float dxMeters = (input.desktopCenterX - primary.desktopCenterX) * metersPerPixel;
+        const float angle = dxMeters / d;
+        // Desktop y grows downward, world y upward.
+        const float yOffset =
+            -(input.desktopCenterY - primary.desktopCenterY) * metersPerPixel;
 
         SpatialPanel panel;
         panel.widthMeters = input.widthMeters;
         panel.heightMeters = input.heightMeters;
-        // Desktop y grows downward, world y upward; a monitor below the
-        // primary in Windows appears below it in the glasses, while the
-        // primary itself sits at eye level.
-        const float yOffset =
-            -(input.desktopCenterY - primary.desktopCenterY) * metersPerPixel;
-        panel.center = {std::sin(center) * d, yOffset, std::cos(center) * d};
-        panel.yawRadians = center;
+        panel.center = {std::sin(angle) * d, yOffset, std::cos(angle) * d};
+        panel.yawRadians = angle;
         panels[index] = panel;
     }
     return panels;

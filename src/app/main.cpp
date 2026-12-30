@@ -493,6 +493,11 @@ void run(const Options& options) {
         input.pixelWidth = sources[i].pixelWidth;
         input.isPrimary = sources[i].isPrimary;
     }
+    for (size_t i = 0; i < sources.size(); ++i) {
+        std::printf("topology: %ls center=(%.0f,%.0f) %ux%u%s\n",
+            sources[i].deviceName.c_str(), sources[i].desktopCenterX, sources[i].desktopCenterY,
+            sources[i].pixelWidth, sources[i].pixelHeight, sources[i].isPrimary ? " PRIMARY" : "");
+    }
     std::vector<SpatialPanel> panelStorage = arrangeTopologyWall(topoInputs);
     // arrangeTopologyWall returns one panel per source in source order.
     std::vector<size_t> panelBySource(panelCount);
