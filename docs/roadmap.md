@@ -70,6 +70,10 @@ Done (continued):
 
 Pending:
 
+Done (continued):
+
+- Resume-from-sleep audit and IMU tracker supervision: the tracker thread died permanently on HID device loss (USB reset on resume being the realistic trigger), leaving the wall gaze-locked off until replug. The render loop now supervises it with capped exponential backoff, and a failed initial start retries too. GPU device loss already self-healed through the exception path; duplication loss through its own re-acquire backoff; glasses output loss through the park/activate lifecycle.
+
 - Layout presets beyond wall distance (focus mode: center-only large).
 - Edge-blur readability presets.
 - First-run hardware checks and recovery instructions.

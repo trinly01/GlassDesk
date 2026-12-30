@@ -37,6 +37,20 @@ public:
     // with a time-bounded acknowledgement drain before closing the device.
     void stop();
 
+    // Re-arms the tracker after its thread died (device loss, USB reset on
+    // resume). Joins the finished thread if needed and clears the stop flag
+    // so a following start() behaves like the first one. The stale sample
+    // buffer is intentionally kept: its timestamps are old enough that the
+    // render loop's freshness checks reject it until fresh data flows.
+    void resetForRestart() {
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        stopRequested_.store(false, std::memory_order_release);
+        lastError_.clear();
+        state_.store(State::Starting, std::memory_order_release);
+    }
+
     // Becomes false if the glasses are unplugged while tracking.
     bool isRunning() const { return state_.load(std::memory_order_acquire) == State::Running; }
 

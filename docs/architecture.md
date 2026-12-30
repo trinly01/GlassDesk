@@ -81,6 +81,7 @@ Concurrency reality, as built:
 - Opens the XREAL HID interface, streams at ~1 kHz, timestamps with host QPC.
 - Runs fusion and publishes orientation into a bounded ring buffer.
 - Streaming is stopped on every exit path, console close included.
+- Supervised: HID device loss (a USB reset during resume from sleep is the realistic trigger) kills the thread, and the render loop restarts it with capped exponential backoff rather than leaving tracking dead for the rest of the activation.
 
 ### Capture (per output, owned by the render thread)
 

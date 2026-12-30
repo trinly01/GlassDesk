@@ -1073,6 +1073,23 @@ void run(const Options& options) {
     int pickupState = 0;  // 0 idle, 1 deeply still, 2 settling after pickup motion
     double pickupStateSince = 0.0;
 
+    // IMU tracker supervision. The tracker thread dies permanently on HID
+    // device loss - a USB reset during resume from sleep is the realistic
+    // trigger - and without restart the wall would stay gaze-locked off for
+    // the rest of the activation. Retries run on this thread with capped
+    // exponential backoff: a wedged device makes start() block on command
+    // timeouts, so the cadence must degrade gracefully. A merely absent
+    // device fails fast (enumeration throws before any command), which is
+    // the common unplugged case.
+    double trackingRetryAt = -1.0;
+    int trackingAttempts = 0;
+    if (!tracking && !options.noTracking) {
+        // The initial start failed (IMU still enumerating after plug-in, or
+        // a transient open failure): arm the same supervision so it
+        // recovers without an app restart.
+        trackingRetryAt = 2.0;
+    }
+
     while (!g_quit) {
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
@@ -1241,7 +1258,24 @@ void run(const Options& options) {
         lastCursorGen = cursorGenTotal;
         if (tracking && !tracker.isRunning()) {
             tracking = false;
-            std::cerr << "head tracking lost; the screen now follows your head" << std::endl;
+            trackingAttempts = 0;
+            trackingRetryAt = seconds + 2.0;
+            std::cerr << "head tracking lost; the screen now follows your head"
+                      << " (retrying)" << std::endl;
+        }
+        if (!tracking && !options.noTracking && trackingRetryAt >= 0.0 &&
+            seconds >= trackingRetryAt) {
+            tracker.resetForRestart();
+            std::string error;
+            if (tracker.start(error)) {
+                tracking = true;
+                trackingAttempts = 0;
+                trackingRetryAt = -1.0;
+                std::cerr << "head tracking recovered" << std::endl;
+            } else {
+                ++trackingAttempts;
+                trackingRetryAt = seconds + std::min(2.0 + 2.0 * trackingAttempts, 15.0);
+            }
         }
 
         OrientationSample sample;
