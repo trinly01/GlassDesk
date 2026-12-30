@@ -88,7 +88,13 @@ Because the target is a handheld PC, optimization includes battery use:
 
 ## Text clarity budget
 
-Performance is meaningless if text is unreadable.
+Performance is meaningless if text is unreadable. The governing metric is character visual angle: ISO 9241-303 sets 16 arcminutes as the minimum and 20-22 as the recommendation for sustained reading. The hardware ceiling is fixed - at 40.6 degrees horizontal the display resolves 1.27 arcminutes per pixel - so the budget arithmetic is exact:
+
+- At the pixel-parity wall distance (~2.2 m for 1080p panels), Windows 100%-scale text lands at only ~13 arcminutes. Zooming the wall closer trades field coverage for size but cannot escape the tradeoff alone.
+- **Windows display scaling on the captured outputs is the primary readability lever**: 150% scaling lifts parity-distance text to ~20 arcminutes, the recommended zone. This is the single most impactful user adjustment and costs only information density.
+- Zooming past parity magnifies texels (soft but larger); zooming beyond it undersamples (scintillation). The default sits at parity because both directions are compromises.
+
+Rendering rules that follow:
 
 - Render final output at the glasses' native panel resolution.
 - Preserve 1:1 source texture sampling where practical.

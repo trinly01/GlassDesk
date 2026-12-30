@@ -182,3 +182,25 @@ References:
 **Evidence:** Two measured failure modes. Windows pins windows to coordinates rather than outputs, so rearranging displays in Settings strands the fullscreen compositor window at stale coordinates over physical monitors - and pure rearrangement does not even fire WM_DISPLAYCHANGE. And a fullscreen topmost window keeps displaying its last presented frame for as long as it exists, so leaking it across activations stacked frozen zombie copies over whatever occupied the stale coordinates.
 
 **Confidence:** High, validated in use.
+
+## D14. Spatial comfort parameters: what the evidence supports
+
+**Decision:** Keep the eye-distance parameter as the single zoom control, with the default at pixel parity (~2.2 m for 1080p panels), presets at 1.6/2.2/3.2 m, and document Windows display scaling as the primary readability lever. No independent curvature control. Angular compression of wide walls is not implemented and stays a measured-future-item, not a documented feature.
+
+**Evidence, gathered 2026-12-30 from standards, literature, and product practice:**
+
+1. **Character visual angle is the readability metric that matters.** ISO 9241-303: minimum 16 arcminutes for occasional reading, 20-22 recommended for regular work. A Berkeley/HFES study measured productivity improving up to 30% at ~23 arcmin versus 14-16 arcmin. MIL-STD-1472F lineage: 16 arcmin critical minimum, 10 for non-critical only.
+2. **The glasses are the hard ceiling**: 46 deg diagonal FOV on a 16:9 panel means ~40.6 deg horizontal, so 47.3 px/deg = 1.27 arcmin per display pixel. No rendering trick exceeds that angular pixel density.
+3. **Pixel parity is the natural default.** Immersed's own guidance: aim for 1:1 mapping between virtual screen pixels and headset pixels. At 2.2 m a 1080p GlassDesk panel samples at 1.21 arcmin/px - parity x0.96, essentially exact. Zooming past parity buys text size with magnification blur; zooming beyond it undersamples and text scintillates.
+4. **The uncomfortable arithmetic**: Windows 100%-scale text (~11 px cap height) is only ~13 arcmin at the parity distance - below the ISO minimum. At the near preset (1.6 m, parity x1.27) it reaches ~18 arcmin but the panel spills past the horizontal FOV. **Wall zoom alone cannot produce both comfortable text and full-panel visibility; Windows display scaling on the captured outputs is the lever that does.** At 150% scaling, parity-distance text reaches ~20 arcmin - the recommended zone - at the cost of information density, which is the user's explicit tradeoff to make.
+5. **Distance is not a comfort/vergence dimension here.** In mirrored mode both eyes receive identical images, so vergence rests at the fixed optical focal plane regardless of the rendered distance parameter. Immersed's "prefer large and far for less eye strain" applies to stereo VR vergence and does not transfer. For GlassDesk the parameter is purely angular size, and labeling it wall size rather than distance is honest.
+6. **Curvature needs no independent control**: the cylindrical wall keeps outer panel surfaces facing the eye, which is geometrically correct at any radius, matching the flat-or-curved practice of established products.
+7. XREAL's own Nebula arranges roughly 27-inch virtual monitors at user-adjustable distances; users in reviews describe productivity text as readable but comfort-limited, consistent with the arcmin arithmetic above.
+
+**Confidence:** High on the arithmetic and standards; medium on individual comfort variance, which the presets exist to absorb.
+
+References:
+- ISO 9241-303 character height requirements (16 arcmin minimum, 20-22 recommended)
+- Ko, Mohapatra, Bailey, Sheedy, Rempel - Font Size and Reflective Glare, HFES 2012
+- MIL-STD-1472F display legibility guidance via FAA HFDS chapter 5
+- https://docs.immersed.com/faq/tips-to-improving-screen-clarity/

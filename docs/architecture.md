@@ -132,7 +132,6 @@ This boundary permits a later D3D12 cross-adapter transfer node without rewritin
 
 - Panels are planar quads in world space, yawed to face the eye on the curved wall.
 - The wall reproduces the actual Windows display topology: horizontal and vertical offsets map to world meters at a fixed density, the primary display anchors dead-center, and ordering matches the desktop so muscle memory transfers.
-- Wide topologies compress angularly past a comfort radius so far displays stay reachable without exaggerated head turns.
 - Recentering adopts the full current orientation, roll included, so constant sensor-frame errors cancel out of the relative view: `q_display = inverse(q_recenter) * q_imu`. Gravity fusion keeps the horizon stable between recenters.
 - Orientation is late-latched. Prediction is constant-velocity over the measured pipeline horizon; adding a scanout lead was measured to over-predict and make text swim.
 - The rendered pose uses adaptive low-pass filtering (the SO(3) form of the 1 euro filter): heavy smoothing while still, nearly unfiltered during motion, with a smoothed cutoff transition so the regime change itself never causes steps.
