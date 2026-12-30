@@ -245,6 +245,50 @@ HWND createBorderlessWindow(int32_t left, int32_t top, int width, int height) {
     return hwnd;
 }
 
+struct ForeignTopmostProbe {
+    HWND self = nullptr;
+    DWORD pid = 0;
+    RECT rect{};
+    bool covered = false;
+};
+
+BOOL CALLBACK foreignTopmostProc(HWND candidate, LPARAM param) {
+    auto* probe = reinterpret_cast<ForeignTopmostProbe*>(param);
+    if (candidate == probe->self || !IsWindowVisible(candidate)) {
+        return TRUE;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(candidate, &pid);
+    if (pid == probe->pid ||
+        (GetWindowLongW(candidate, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+        return TRUE;
+    }
+    RECT r{};
+    if (GetWindowRect(candidate, &r) &&
+        r.left < probe->rect.right && r.right > probe->rect.left &&
+        r.top < probe->rect.bottom && r.bottom > probe->rect.top) {
+        probe->covered = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// Foreign always-on-top windows outrank this one in the topmost band by
+// recency: Snipping Tool's frozen capture overlay is the common case, and
+// while it covers the glasses output DWM stops composing our frames, so the
+// wearer sees its still image and head tracking appears dead even though
+// the wall keeps rendering behind it.
+bool foreignTopmostCoversWindow(HWND hwnd) {
+    ForeignTopmostProbe probe{};
+    probe.self = hwnd;
+    probe.pid = GetCurrentProcessId();
+    if (!GetWindowRect(hwnd, &probe.rect)) {
+        return false;
+    }
+    EnumWindows(foreignTopmostProc, reinterpret_cast<LPARAM>(&probe));
+    return probe.covered;
+}
+
 // Returns the refresh rate while the output is still where the window was
 // placed, or 0 once it has moved, been resized, or been unplugged.
 // Switch the output to the highest refresh rate it exposes at the given
@@ -1107,6 +1151,7 @@ void run(const Options& options) {
     Quat displayedCamera;
     bool poseFilterInit = false;
     double lastRenderSeconds = 0.0;
+    double lastTopmostAssert = -1.0;
     float cutoffSmooth = 0.15f;
     std::cout << "Rendering. Ctrl+Alt+R = recenter, Ctrl+Alt+Q = quit." << std::endl;
 
@@ -1452,6 +1497,18 @@ void run(const Options& options) {
             // so idle detection re-engages within about a second; real
             // motion rebuilds it within milliseconds once samples return.
             motionEma *= 0.98f;
+        }
+        // Among topmost windows the most recent assertion wins, so a foreign
+        // overlay (Snipping Tool's frozen capture image is the common one)
+        // can sit above the compositor and hide every frame we present.
+        // Re-assert whenever one covers the glasses output; the probe is a
+        // handful of window-manager calls at a quarter-second cadence.
+        if (seconds - lastTopmostAssert >= 0.25) {
+            lastTopmostAssert = seconds;
+            if (foreignTopmostCoversWindow(hwnd)) {
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
         }
         const bool skipping = !sources.empty() && haveRendered && !recenter &&
             !layoutDirty && !recorder.recording() && totalCaptured() == lastCaptured &&
