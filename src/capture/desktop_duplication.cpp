@@ -1,5 +1,6 @@
 #include "capture/desktop_duplication.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,6 +51,20 @@ UINT fetchFrameRects(
         return 0;
     }
     return sizeOrCount / sizeof(RectT);
+}
+
+// Clamps a driver rectangle into the frame bounds. Coordinates are expected
+// inside the image, but an out-of-bounds rect would wrap to a huge UINT
+// offset and be silently dropped by the copy calls - lost coverage with no
+// diagnostic. Anything fully outside collapses to empty and is dropped by
+// the caller.
+RECT sanitizeRect(const RECT& r, uint32_t width, uint32_t height) {
+    RECT clamped{};
+    clamped.left = std::clamp<LONG>(r.left, 0, static_cast<LONG>(width));
+    clamped.top = std::clamp<LONG>(r.top, 0, static_cast<LONG>(height));
+    clamped.right = std::clamp<LONG>(r.right, clamped.left, static_cast<LONG>(width));
+    clamped.bottom = std::clamp<LONG>(r.bottom, clamped.top, static_cast<LONG>(height));
+    return clamped;
 }
 
 } // namespace
@@ -261,6 +276,29 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
             duplication_.Get(), &IDXGIOutputDuplication::GetFrameDirtyRects, dirtyRects_);
         gotMove = fetchFrameRects(
             duplication_.Get(), &IDXGIOutputDuplication::GetFrameMoveRects, moveRects_);
+        // Compact both lists in place: clamp every rect into the frame and
+        // drop empties, so the area math and both copy paths only ever see
+        // valid coordinates.
+        UINT dirtyKeep = 0;
+        for (UINT i = 0; i < gotDirty; ++i) {
+            const RECT clamped =
+                sanitizeRect(dirtyRects_[i], frameDesc.Width, frameDesc.Height);
+            if (clamped.right > clamped.left && clamped.bottom > clamped.top) {
+                dirtyRects_[dirtyKeep++] = clamped;
+            }
+        }
+        gotDirty = dirtyKeep;
+        UINT moveKeep = 0;
+        for (UINT i = 0; i < gotMove; ++i) {
+            DXGI_OUTDUPL_MOVE_RECT move = moveRects_[i];
+            move.DestinationRect =
+                sanitizeRect(move.DestinationRect, frameDesc.Width, frameDesc.Height);
+            if (move.DestinationRect.right > move.DestinationRect.left &&
+                move.DestinationRect.bottom > move.DestinationRect.top) {
+                moveRects_[moveKeep++] = move;
+            }
+        }
+        gotMove = moveKeep;
         const UINT rectTotal = gotDirty + gotMove;
         if (rectTotal == 0) {
             // A presented frame with no image delta: the persistent texture
@@ -275,7 +313,7 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
             const RECT& r = moveRects_[i].DestinationRect;
             changedArea += static_cast<int64_t>(r.right - r.left) * (r.bottom - r.top);
         }
-        fullCopy = rectTotal > 256 ||
+        fullCopy = rectTotal > 256 || partialSinceFull_ >= 240 ||
             changedArea * 2 > static_cast<int64_t>(frameDesc.Width) * frameDesc.Height;
     }
 
@@ -283,6 +321,7 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
         if (fullCopy) {
             context_->CopyResource(baseTexture_.Get(), frameTexture.Get());
             ++fullCopies_;
+            partialSinceFull_ = 0;
             return true;
         }
         // Same-adapter partial path: one subresource copy per changed rect.
@@ -301,6 +340,7 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
                 baseTexture_.Get(), 0, r.left, r.top, 0, frameTexture.Get(), 0, &box);
         }
         ++partialCopies_;
+        ++partialSinceFull_;
         return true;
     }
 
@@ -308,7 +348,8 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
     // CPU memcpy straight into the mapped presentation texture. Measured at
     // ~1.2 ms per 1080p frame on the target handheld, and only paid when the
     // foreign desktop actually changes.
-    if (!foreignStaging_) {
+    if (!foreignStaging_ || stagingWidth_ != frameDesc.Width ||
+        stagingHeight_ != frameDesc.Height || stagingFormat_ != frameDesc.Format) {
         D3D11_TEXTURE2D_DESC stagingDesc{};
         stagingDesc.Width = frameDesc.Width;
         stagingDesc.Height = frameDesc.Height;
@@ -321,6 +362,9 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
         if (FAILED(foreignDevice_->CreateTexture2D(&stagingDesc, nullptr, &foreignStaging_))) {
             return false;
         }
+        stagingWidth_ = frameDesc.Width;
+        stagingHeight_ = frameDesc.Height;
+        stagingFormat_ = frameDesc.Format;
     }
     // The staging copy stays full-frame: it runs on the foreign adapter
     // where GPU bandwidth is not the bottleneck, and keeping it whole means
@@ -351,6 +395,7 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
                 rowBytes);
         }
         ++fullCopies_;
+        partialSinceFull_ = 0;
     } else {
         // Per-rect row segments: only the changed span of each row crosses
         // the CPU boundary. This is where the 1.2 ms full-frame memcpy
@@ -372,6 +417,7 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
             copyRectRows(moveRects_[i].DestinationRect);
         }
         ++partialCopies_;
+        ++partialSinceFull_;
     }
     context_->Unmap(baseTexture_.Get(), 0);
     foreignContext_->Unmap(foreignStaging_.Get(), 0);

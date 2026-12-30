@@ -93,6 +93,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> foreignDevice_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> foreignContext_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> foreignStaging_;
+    // The staging texture must match the delivered frame exactly: a mode
+    // change resizes baseTexture_ but a stale staging buffer turns the
+    // full-frame memcpy into an out-of-bounds read.
+    uint32_t stagingWidth_ = 0;
+    uint32_t stagingHeight_ = 0;
+    DXGI_FORMAT stagingFormat_ = DXGI_FORMAT_UNKNOWN;
 
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
     // Clean desktop copy; the cursor is never drawn into it.
@@ -122,6 +128,10 @@ private:
     uint64_t framesCaptured_ = 0;
     uint64_t partialCopies_ = 0;
     uint64_t fullCopies_ = 0;
+    // Partial copies trust that every pixel delta was covered by a reported
+    // rectangle; a silently dropped rect would corrupt the persistent
+    // texture forever. Periodic full copies bound that risk.
+    uint32_t partialSinceFull_ = 0;
     // Scratch for the per-frame dirty/move rectangle queries; resized only
     // when the driver reports more rectangles than before.
     std::vector<RECT> dirtyRects_;
