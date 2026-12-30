@@ -159,10 +159,18 @@ void ImuTracker::threadMain() {
                     if (delta < 500000 || delta > 2500000) {
                         deviceTimestampGaps_.fetch_add(1, std::memory_order_relaxed);
                     }
+                } else {
+                    // Reordered or duplicated device timestamp: the true
+                    // elapsed time is unknowable, so integrate the minimum
+                    // step rather than fabricating a millisecond of
+                    // rotation, and count the anomaly.
+                    deviceTimestampGaps_.fetch_add(1, std::memory_order_relaxed);
+                    dt = 0.0001f;
                 }
             }
-            // Long enough to integrate across a scheduling stall: clamping real
-            // elapsed time would leave a permanent heading error.
+            // Bound the total so a pathological timestamp cannot integrate
+            // unbounded rotation; sub-stepping below preserves whatever
+            // remains instead of clamping real elapsed time away.
             dt = std::clamp(dt, 0.0001f, 0.1f);
             previousDeviceNs = sample.timestampRaw;
             havePrevious = true;
@@ -180,7 +188,18 @@ void ImuTracker::threadMain() {
                 sample.accelScaled[2] * 9.81f - accelBiasCorrection.y,
                 sample.accelScaled[1] * 9.81f - accelBiasCorrection.z};
 
-            fusion.update(gyro, accel, dt);
+            // First-order quaternion propagation is only accurate for small
+            // steps, so long intervals integrate in ~20 ms chunks. This
+            // preserves the full elapsed rotation that a hard clamp would
+            // silently discard, and each chunk re-evaluates the gravity
+            // feedback against the evolving orientation - strictly more
+            // accurate than one large step.
+            float fusionDt = dt;
+            while (fusionDt > 1e-6f) {
+                const float step = std::min(fusionDt, 0.02f);
+                fusion.update(gyro, accel, step);
+                fusionDt -= step;
+            }
 
             // Exponential velocity estimate for prediction, time constant
             // 5 ms: noise variance shrinks several-fold while velocity

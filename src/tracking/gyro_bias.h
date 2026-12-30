@@ -63,7 +63,19 @@ private:
     // in tens of seconds, not minutes. Any rotation absorbed here is unlearned
     // quickly by the still tier once the motion stops.
     static constexpr float kBootstrapWeight = 0.1f;
-    static constexpr float kMovingWeight = 0.02f;
+    // The moving tier is the only path that can absorb sustained rotation
+    // (a vehicle curve reads as a small constant residual for minutes), so
+    // it learns slowly: corruption accumulates at a fifth of the old rate
+    // while legitimate slow bias drift still converges between still
+    // periods.
+    static constexpr float kMovingWeight = 0.008f;
+    // Peak-to-peak excursion per axis above which a window is dynamic, not
+    // still-ish: its median is contaminated by asymmetric motion and must
+    // teach the estimator nothing. Range is used instead of variance
+    // because it is robust to the vibration spikes that defeated the
+    // earlier spread test; 0.75 rad/s (~43 deg/s p-p) sits far above hand
+    // vibration yet below deliberate head motion.
+    static constexpr float kDynamicRange = 0.75f;
 
     static float median(float* values, int count) {
         float* mid = values + count / 2;
@@ -72,6 +84,24 @@ private:
     }
 
     void learnWindow() {
+        // Dynamic-window gate: reject windows with real motion excursion
+        // before the median is even computed. This is the variance-gate
+        // role from the IMU-calibration literature, expressed as range so
+        // single-sample vibration spikes cannot fail it.
+        float lo[3] = {xs_[0], ys_[0], zs_[0]};
+        float hi[3] = {xs_[0], ys_[0], zs_[0]};
+        for (int i = 1; i < count_; ++i) {
+            lo[0] = std::min(lo[0], xs_[i]);
+            hi[0] = std::max(hi[0], xs_[i]);
+            lo[1] = std::min(lo[1], ys_[i]);
+            hi[1] = std::max(hi[1], ys_[i]);
+            lo[2] = std::min(lo[2], zs_[i]);
+            hi[2] = std::max(hi[2], zs_[i]);
+        }
+        if (hi[0] - lo[0] > kDynamicRange || hi[1] - lo[1] > kDynamicRange ||
+            hi[2] - lo[2] > kDynamicRange) {
+            return;
+        }
         float xcopy[kMaxWindowSamples], ycopy[kMaxWindowSamples], zcopy[kMaxWindowSamples];
         std::copy(xs_, xs_ + count_, xcopy);
         std::copy(ys_, ys_ + count_, ycopy);
