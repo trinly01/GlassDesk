@@ -44,8 +44,11 @@ std::vector<VirtualOutputInfo> VirtualDisplayBackend::enumerateOutputs() {
 
         DISPLAY_DEVICEW monitor{};
         monitor.cb = sizeof(monitor);
-        info.monitorConnected = EnumDisplayDevicesW(device.DeviceName, 0, &monitor, 0) != 0 &&
-            (monitor.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0;
+        // Monitor presence is the plugged-in signal: the driver keeps a
+        // monitor device on every configured output permanently, but Windows
+        // clears its ACTIVE flag when the output leaves the desktop, so
+        // requiring ACTIVE made detached virtuals impossible to re-attach.
+        info.monitorConnected = EnumDisplayDevicesW(device.DeviceName, 0, &monitor, 0) != 0;
 
         if (info.attachedToDesktop) {
             DEVMODEW current{};
