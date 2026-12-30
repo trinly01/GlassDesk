@@ -52,7 +52,7 @@ struct Options {
     bool record = false;
     bool help = false;
     float verticalFovDeg = 23.5f;
-    float predictMs = 8.0f;
+    float predictMs = -1.0f;  // negative: half the frame period
     float latchMarginMs = 5.0f;
 };
 
@@ -162,6 +162,45 @@ HWND createBorderlessWindow(int32_t left, int32_t top, int width, int height) {
 
 // Returns the refresh rate while the output is still where the window was
 // placed, or 0 once it has moved, been resized, or been unplugged.
+// Switch the output to the highest refresh rate it exposes at the given
+// resolution. The frame period halves at 120 Hz, and prediction error scales
+// with the square of the prediction horizon, so this is the largest single
+// smoothness win the hardware offers. The change is dynamic: nothing is
+// written to the registry and the mode reverts on reboot.
+uint32_t switchToHighestRefreshRate(const std::wstring& deviceName, uint32_t width, uint32_t height) {
+    DEVMODEW current{};
+    current.dmSize = sizeof(current);
+    if (!EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &current)) {
+        return 0;
+    }
+    uint32_t best = current.dmDisplayFrequency;
+    DEVMODEW mode{};
+    for (int index = 0;; ++index) {
+        mode = {};
+        mode.dmSize = sizeof(mode);
+        if (!EnumDisplaySettingsW(deviceName.c_str(), index, &mode)) {
+            break;
+        }
+        if (mode.dmPelsWidth == width && mode.dmPelsHeight == height &&
+            mode.dmBitsPerPel == current.dmBitsPerPel && mode.dmDisplayFrequency > best) {
+            best = mode.dmDisplayFrequency;
+        }
+    }
+    if (best == current.dmDisplayFrequency) {
+        return best;
+    }
+    mode = {};
+    mode.dmSize = sizeof(mode);
+    EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &mode);
+    mode.dmDisplayFrequency = best;
+    mode.dmFields = DM_DISPLAYFREQUENCY;
+    if (ChangeDisplaySettingsExW(deviceName.c_str(), &mode, nullptr, 0, nullptr) !=
+        DISP_CHANGE_SUCCESSFUL) {
+        return current.dmDisplayFrequency;
+    }
+    return best;
+}
+
 uint32_t refreshRateIfUnchanged(const DxgiOutputInfo& output, uint32_t width, uint32_t height) {
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
@@ -203,15 +242,20 @@ public:
     bool recording() const { return recording_; }
 
     // Call before presenting: the backbuffer is not readable afterwards.
+    // Orientations are logged for every frame; bitmaps only every eighth,
+    // because writing them costs milliseconds on the render thread.
     void record(D3D11PresentTarget& target, double seconds, const Quat& camera, const Quat& fused) {
-        if (!recording_ || index_ >= kMaxFrames * kStride || index_++ % kStride != 0) {
+        if (!recording_ || index_ >= kMaxFrames * kStride) {
             return;
         }
-        const int frame = (index_ - 1) / kStride;
-        char path[64];
-        std::snprintf(path, sizeof(path), "frames/frame%04d.bmp", frame);
-        target.dumpBackbufferToFile(path);
-        log_ << frame << ',' << seconds;
+        const int iteration = index_++;
+        if (iteration % kStride == 0) {
+            const int frame = iteration / kStride;
+            char path[64];
+            std::snprintf(path, sizeof(path), "frames/frame%04d.bmp", frame);
+            target.dumpBackbufferToFile(path);
+        }
+        log_ << iteration << ',' << seconds;
         for (const Quat& q : {camera, fused}) {
             log_ << ',' << q.w << ',' << q.x << ',' << q.y << ',' << q.z;
         }
@@ -258,6 +302,8 @@ void run(const Options& options) {
         }
     }
 
+    const uint32_t refreshHz = switchToHighestRefreshRate(output->deviceName, width, height);
+
     const Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter = findAdapterForOutput(output->deviceName);
     if (!adapter) {
         throw std::runtime_error("no DXGI adapter owns the glasses output");
@@ -268,11 +314,15 @@ void run(const Options& options) {
 
     D3D11PresentTarget target;
     target.initialize(adapter.Get(), hwnd, width, height);
-    target.setTiming(output->currentRefreshHz, options.latchMarginMs);
+    target.setTiming(refreshHz, options.latchMarginMs);
+    // Photons for the middle rows arrive about half a scanout after the blank,
+    // so prediction reaches that far by default: 8 ms at 60 Hz, 4 ms at 120 Hz.
+    const float predictMs =
+        options.predictMs >= 0.0f ? options.predictMs : 500.0f / static_cast<float>(refreshHz);
     SceneRenderer renderer;
     renderer.initialize(target.device());
     std::wcout << L"Glasses: " << output->deviceName << L" " << width << L"x" << height << L" @ "
-               << output->currentRefreshHz << L" Hz\n";
+               << refreshHz << L" Hz\n";
 
     ImuTracker tracker;
     bool tracking = false;
@@ -319,6 +369,8 @@ void run(const Options& options) {
     bool haveRendered = false;
     bool recenter = true;
     uint32_t idleSkips = 0;
+    double lastActiveSeconds = 0.0;
+    float motionEma = 0.0f;
     std::cout << "Rendering. Ctrl+Alt+R = recenter, Ctrl+Alt+Q = quit." << std::endl;
 
     // The loop needs little CPU time but must wake promptly before each vertical
@@ -362,12 +414,12 @@ void run(const Options& options) {
         }
         if (g_displayChanged) {
             g_displayChanged = false;
-            const uint32_t refreshHz = refreshRateIfUnchanged(*output, width, height);
-            if (refreshHz == 0) {
+            const uint32_t currentRefreshHz = refreshRateIfUnchanged(*output, width, height);
+            if (currentRefreshHz == 0) {
                 // The window would otherwise cover another monitor.
                 throw std::runtime_error("the glasses display changed or was disconnected");
             }
-            target.setTiming(refreshHz, options.latchMarginMs);
+            target.setTiming(currentRefreshHz, options.latchMarginMs);
         }
 
         // Capture polling is cheap and non-blocking, and must keep running
@@ -405,10 +457,24 @@ void run(const Options& options) {
         if (haveSample) {
             roughCamera = recenterInverse * computeView(sample, 0.0f);
         }
-        const float poseDelta = chordSq(roughCamera, lastCamera);
+        // Motion detection instead of a displacement deadzone: gating on pose
+        // difference alone quantized slow head movement into visible steps,
+        // because the panel only moved once enough displacement accumulated.
+        // Angular velocity catches normal motion immediately, the pose delta
+        // catches drift too slow for the velocity threshold, and the dwell
+        // time keeps rendering continuous while any motion is ongoing.
+        if (haveSample) {
+            motionEma += (sample.gyroRadPerSec.length() - motionEma) * 0.15f;
+        }
+        // 0.02 rad/s is about 1.1 deg/s: above the measured noise floor of the
+        // gyro magnitude at rest (about 0.01) and far below even careful head
+        // motion, which is several degrees per second.
+        if (motionEma > 0.02f || chordSq(roughCamera, lastCamera) > 6e-7f) {
+            lastActiveSeconds = seconds;
+        }
         const bool skipping = captureOutput && haveRendered && !recenter &&
             !recorder.recording() && duplication.framesCaptured() == lastCaptured &&
-            poseDelta < 6e-7f;
+            seconds - lastActiveSeconds > 0.4;
         if (skipping) {
             ++idleSkips;
         }
@@ -418,11 +484,12 @@ void run(const Options& options) {
         if (seconds - statsStart >= 1.0) {
             const TrackerStats stats = tracker.stats();
             std::printf(
-                "fps=%.1f latency=%.1fms missed=%u idle=%u imu=%llu gaps=%llu captured=%llu\n",
+                "fps=%.1f latency=%.1fms missed=%u idle=%u motion=%.4f imu=%llu gaps=%llu captured=%llu\n",
                 statsFrames / (seconds - statsStart),
                 static_cast<double>(target.pacer().latency()) * 1000.0 / ticksPerSecond,
                 target.pacer().missedFrames(),
                 idleSkips,
+                static_cast<double>(motionEma),
                 static_cast<unsigned long long>(stats.sensorPackets),
                 static_cast<unsigned long long>(stats.deviceTimestampGaps),
                 static_cast<unsigned long long>(duplication.framesCaptured()));
@@ -446,7 +513,7 @@ void run(const Options& options) {
 
         Quat camera;
         if (haveSample) {
-            const double horizon = options.predictMs / 1000.0 +
+            const double horizon = predictMs / 1000.0 +
                 static_cast<double>(latchTime + target.pacer().latency() - sample.qpcTicks) /
                     ticksPerSecond;
             const Quat view = computeView(

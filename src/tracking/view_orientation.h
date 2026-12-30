@@ -2,9 +2,6 @@
 
 #include "core/math3d.h"
 
-#include <algorithm>
-#include <cmath>
-
 namespace glassdesk {
 
 // Converts a fused orientation to the renderer's left-handed frame
@@ -19,14 +16,17 @@ inline Quat renderFromFusion(const Quat& fused) {
     return Quat{q.w, -q.x, -q.y, q.z}.normalized();
 }
 
-// Reference pose for recentering: the heading and pitch of the current view.
-// Roll is left out so panels stay level with gravity even if the head was
-// tilted when recentering.
+// Reference pose for recentering: the full current orientation, roll included.
+//
+// Copying roll lets constant sensor errors cancel out of the relative view:
+// accelerometer bias and any misalignment between the IMU and the display
+// panels are fixed sensor-frame rotations, so they are present in both the
+// reference and every later pose and subtract away. Forcing gravity level
+// here instead would bake any such error permanently into the horizon with
+// no way for the wearer to correct it; copying the glasses' own angle means
+// recentering with the head held naturally level gives a level horizon.
 inline Quat recenterReference(const Quat& render) {
-    const Vec3 forward = render.rotate({0, 0, 1});
-    const float yaw = std::atan2(forward.x, forward.z);
-    const float pitch = -std::asin(std::clamp(forward.y, -1.0f, 1.0f));
-    return Quat::fromAxisAngle({0, 1, 0}, yaw) * Quat::fromAxisAngle({1, 0, 0}, pitch);
+    return render;
 }
 
 } // namespace glassdesk

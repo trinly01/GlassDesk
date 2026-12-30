@@ -56,15 +56,19 @@ int main(int argc, char* argv[]) {
         std::printf("(speech unavailable, watch the printed cues instead)\n");
     }
 
+    // Second argument: silent capture of N seconds, no cue protocol.
+    const double silentSeconds = argc > 2 ? std::atof(argv[2]) : 0.0;
+    const double duration = silentSeconds > 0.0 ? silentSeconds : 45.0;
+
     const auto start = std::chrono::steady_clock::now();
     size_t nextCue = 0;
     uint64_t lastDeviceNs = 0;
     while (true) {
         const auto now = std::chrono::steady_clock::now();
         const double elapsed = std::chrono::duration<double>(now - start).count();
-        if (elapsed > 45.0) break;
+        if (elapsed > duration) break;
 
-        if (nextCue < sizeof(cues) / sizeof(cues[0]) && elapsed >= cues[nextCue].second) {
+        if (silentSeconds <= 0.0 && nextCue < sizeof(cues) / sizeof(cues[0]) && elapsed >= cues[nextCue].second) {
             std::printf("[%2ds] >>> %s\n", cues[nextCue].second, cues[nextCue].instruction);
             if (voice) {
                 wchar_t wide[256];

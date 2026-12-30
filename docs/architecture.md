@@ -131,7 +131,7 @@ This boundary permits a later D3D12 cross-adapter transfer node without rewritin
 - Panels are planar or curved meshes in angular space.
 - Default wall uses 1-3 large panels near center.
 - Default content scale is user-adjustable, expected around 80-90% for edge blur avoidance.
-- Recentering uses the heading and pitch of the current view, never roll, so panels stay level: `q_display = inverse(q_recenter) * q_imu`.
+- Recentering adopts the full current orientation, roll included, so constant sensor-frame errors (accelerometer bias, IMU-to-display misalignment) cancel out of the relative view: `q_display = inverse(q_recenter) * q_imu`. Gravity fusion keeps the horizon stable between recenters.
 - Orientation is late-latched. Prediction is constant-velocity over the measured present horizon.
 - Final orientation is not aggressively low-pass filtered; latency is worse than tiny jitter.
 

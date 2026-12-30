@@ -81,8 +81,11 @@ void ImuTracker::threadMain() {
         }
 
         // Factory calibration: seeds gyro bias correction. Adaptive refinement
-        // handles thermal drift on top of this baseline.
+        // handles thermal drift on top of this baseline. The accelerometer bias
+        // matters just as much: a small uncorrected offset tilts the measured
+        // gravity vector, and the level of every panel with it.
         Vec3 biasCorrection{};
+        Vec3 accelBiasCorrection{};
         try {
             const std::vector<uint8_t> blob = channel.readCalibrationBlob(500);
             float gyroBias[3] = {};
@@ -91,6 +94,20 @@ void ImuTracker::threadMain() {
                 // output = base - correction, where base is the remapped raw value.
                 biasCorrection = {gyroBias[0], -gyroBias[1], -gyroBias[2]};
                 calibrationLoaded_.store(true, std::memory_order_relaxed);
+                printf(
+                    "calibration: gyro bias %.4f %.4f %.4f (driver units)\n",
+                    static_cast<double>(gyroBias[0]),
+                    static_cast<double>(gyroBias[1]),
+                    static_cast<double>(gyroBias[2]));
+            }
+            float accelBias[3] = {};
+            if (scanCalibrationVector(blob, "accel_bias", accelBias)) {
+                accelBiasCorrection = {accelBias[0], -accelBias[1], -accelBias[2]};
+                printf(
+                    "calibration: accel bias %.4f %.4f %.4f m/s^2\n",
+                    static_cast<double>(accelBias[0]),
+                    static_cast<double>(accelBias[1]),
+                    static_cast<double>(accelBias[2]));
             }
         } catch (...) {
             // Calibration is beneficial but not required; continue without it.
@@ -159,9 +176,9 @@ void ImuTracker::threadMain() {
             const Vec3 gyro = biasEstimator.correct(gyroBase, dt);
 
             Vec3 accel{
-                -sample.accelScaled[0] * 9.81f,
-                sample.accelScaled[2] * 9.81f,
-                sample.accelScaled[1] * 9.81f};
+                -sample.accelScaled[0] * 9.81f - accelBiasCorrection.x,
+                sample.accelScaled[2] * 9.81f - accelBiasCorrection.y,
+                sample.accelScaled[1] * 9.81f - accelBiasCorrection.z};
 
             fusion.update(gyro, accel, dt);
 

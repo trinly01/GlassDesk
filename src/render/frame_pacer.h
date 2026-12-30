@@ -55,12 +55,15 @@ public:
         // margin, which then takes seconds of steady rendering to decay.
         ++framesSeen_;
         if (lateness > period_) {
-            if (framesSeen_ > 8) {
+            // Warmup covers shader compilation and the first capture copies:
+            // those frames are slow for reasons that say nothing about steady
+            // state, and a margin inflated there takes seconds to decay.
+            if (framesSeen_ > 40) {
                 ++missed_;
                 margin_ = std::min(margin_ + step_, period_);
             }
         } else {
-            margin_ = std::max(margin_ - step_ / 512, minMargin_);
+            margin_ = std::max(margin_ - step_ / 256, minMargin_);
         }
     }
 
