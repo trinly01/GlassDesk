@@ -370,6 +370,8 @@ struct CaptureSource {
     // wall placement. Filled after capture initialization.
     float desktopCenterX = 0.0f;
     float desktopCenterY = 0.0f;
+    int32_t desktopLeft = 0;
+    int32_t desktopTop = 0;
     uint32_t pixelWidth = 1920;
     uint32_t pixelHeight = 1080;
     bool isPrimary = false;
@@ -728,6 +730,8 @@ void run(const Options& options) {
                         static_cast<float>(info.desktopLeft + info.desktopRight) * 0.5f;
                     source.desktopCenterY =
                         static_cast<float>(info.desktopTop + info.desktopBottom) * 0.5f;
+                    source.desktopLeft = info.desktopLeft;
+                    source.desktopTop = info.desktopTop;
                     source.pixelWidth =
                         static_cast<uint32_t>(info.desktopRight - info.desktopLeft);
                     source.pixelHeight =
@@ -872,6 +876,11 @@ void run(const Options& options) {
         return total;
     };
 
+    LONG lastCursorX = 0;
+    LONG lastCursorY = 0;
+    bool lastCursorShowing = false;
+    uint64_t lastCursorGen = 0;
+
     while (!g_quit) {
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
@@ -966,6 +975,57 @@ void run(const Options& options) {
                 panel.heightMeters = panel.widthMeters * aspect;
             }
         }
+
+        // Cursor sprite: the position is sampled fresh every render frame,
+        // which is what makes mouse movement perfectly smooth at full render
+        // rate instead of skipping between duplication deliveries. Positions
+        // are in the upright desktop coordinate space, exactly matching the
+        // panel geometry space, so no rotation math is involved anywhere.
+        POINT cursorPoint{};
+        GetCursorPos(&cursorPoint);
+        CURSORINFO cursorInfo{};
+        cursorInfo.cbSize = sizeof(cursorInfo);
+        const bool cursorShowing =
+            GetCursorInfo(&cursorInfo) && (cursorInfo.flags & CURSOR_SHOWING) != 0;
+        uint64_t cursorGenTotal = 0;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            CaptureSource& source = sources[i];
+            SpatialPanel& panel = panelStorage[panelBySource[i]];
+            panel.cursorTexture = nullptr;
+            panel.cursorXorTexture = nullptr;
+            cursorGenTotal += source.duplication.cursorGeneration();
+            if (!cursorShowing || !source.duplication.cursorValid()) {
+                continue;
+            }
+            const int32_t right = source.desktopLeft + static_cast<int32_t>(source.pixelWidth);
+            const int32_t bottom = source.desktopTop + static_cast<int32_t>(source.pixelHeight);
+            if (cursorPoint.x < source.desktopLeft || cursorPoint.x >= right ||
+                cursorPoint.y < source.desktopTop || cursorPoint.y >= bottom) {
+                continue;
+            }
+            const float widthF = static_cast<float>(source.pixelWidth);
+            const float heightF = static_cast<float>(source.pixelHeight);
+            panel.cursorU = static_cast<float>(
+                cursorPoint.x - source.duplication.cursorHotX() - source.desktopLeft) / widthF;
+            panel.cursorV = static_cast<float>(
+                cursorPoint.y - source.duplication.cursorHotY() - source.desktopTop) / heightF;
+            panel.cursorSizeU =
+                static_cast<float>(source.duplication.cursorWidth()) / widthF;
+            panel.cursorSizeV =
+                static_cast<float>(source.duplication.cursorHeight()) / heightF;
+            panel.cursorTexture = source.duplication.cursorTexture();
+            panel.cursorXorTexture = source.duplication.cursorXorTexture();
+        }
+        // Cursor movement is a visual change and must release the idle skip
+        // exactly like capture arrivals do, or the sprite would freeze in
+        // place on a static desktop.
+        const bool cursorChanged = cursorPoint.x != lastCursorX ||
+            cursorPoint.y != lastCursorY || cursorShowing != lastCursorShowing ||
+            cursorGenTotal != lastCursorGen;
+        lastCursorX = cursorPoint.x;
+        lastCursorY = cursorPoint.y;
+        lastCursorShowing = cursorShowing;
+        lastCursorGen = cursorGenTotal;
         if (tracking && !tracker.isRunning()) {
             tracking = false;
             std::cerr << "head tracking lost; the screen now follows your head" << std::endl;
@@ -1002,7 +1062,7 @@ void run(const Options& options) {
         }
         const bool skipping = !sources.empty() && haveRendered && !recenter &&
             !recorder.recording() && totalCaptured() == lastCaptured &&
-            seconds - lastActiveSeconds > 0.4;
+            !cursorChanged && seconds - lastActiveSeconds > 0.4;
         if (skipping) {
             ++idleSkips;
         }

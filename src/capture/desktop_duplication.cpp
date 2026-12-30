@@ -13,35 +13,6 @@ using Microsoft::WRL::ComPtr;
 namespace glassdesk {
 namespace {
 
-const char* kCursorShaderSource = R"(
-cbuffer CursorConstants : register(b0) {
-    // x, y, w, h in output texture pixels.
-    float4 rect;
-    float2 texSize;
-};
-
-struct PSInput {
-    float4 pos : SV_Position;
-    float2 uv : TEXCOORD0;
-};
-
-Texture2D cursorTexture : register(t0);
-SamplerState cursorSampler : register(s0);
-
-PSInput VSMain(uint id : SV_VertexID) {
-    float2 uv = float2(id & 1, id >> 1);
-    float2 px = rect.xy + uv * rect.zw;
-    PSInput output;
-    output.pos = float4(px.x / texSize.x * 2.0 - 1.0, 1.0 - px.y / texSize.y * 2.0, 0.0, 1.0);
-    output.uv = uv;
-    return output;
-}
-
-float4 PSMain(PSInput input) : SV_Target {
-    return cursorTexture.Sample(cursorSampler, input.uv);
-}
-)";
-
 bool debugDumpEnabled() {
     static const bool enabled = [] {
         char* value = nullptr;
@@ -68,92 +39,6 @@ void DesktopDuplication::initialize(
     outputDeviceName_ = outputDeviceName;
     if (!createDuplication()) {
         throw std::runtime_error("failed to create desktop duplication for the output");
-    }
-
-    ComPtr<ID3DBlob> vsBlob;
-    ComPtr<ID3DBlob> errors;
-    HRESULT hr = D3DCompile(
-        kCursorShaderSource,
-        std::char_traits<char>::length(kCursorShaderSource),
-        "glassdesk_cursor",
-        nullptr,
-        nullptr,
-        "VSMain",
-        "vs_4_0",
-        D3DCOMPILE_OPTIMIZATION_LEVEL3,
-        0,
-        &vsBlob,
-        &errors);
-    if (FAILED(hr)) {
-        throw std::runtime_error("cursor vertex shader compile failed");
-    }
-    if (FAILED(device_->CreateVertexShader(
-            vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &cursorVs_))) {
-        throw std::runtime_error("cursor vertex shader creation failed");
-    }
-    ComPtr<ID3DBlob> psBlob;
-    hr = D3DCompile(
-        kCursorShaderSource,
-        std::char_traits<char>::length(kCursorShaderSource),
-        "glassdesk_cursor",
-        nullptr,
-        nullptr,
-        "PSMain",
-        "ps_4_0",
-        D3DCOMPILE_OPTIMIZATION_LEVEL3,
-        0,
-        &psBlob,
-        &errors);
-    if (FAILED(hr) ||
-        FAILED(device_->CreatePixelShader(
-            psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &cursorPs_))) {
-        throw std::runtime_error("cursor pixel shader creation failed");
-    }
-
-    D3D11_BUFFER_DESC cbDesc{};
-    cbDesc.ByteWidth = 32;
-    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
-    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(device_->CreateBuffer(&cbDesc, nullptr, &cursorConstants_))) {
-        throw std::runtime_error("cursor constant buffer creation failed");
-    }
-
-    D3D11_BLEND_DESC blendDesc{};
-    blendDesc.RenderTarget[0].BlendEnable = TRUE;
-    blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(device_->CreateBlendState(&blendDesc, &cursorBlend_))) {
-        throw std::runtime_error("cursor blend state creation failed");
-    }
-
-    // Inversion layer: src*(1-dst) + dst*(1-src) approximates the bitwise XOR
-    // the hardware cursor applies, the same blend FFmpeg's ddagrab uses.
-    D3D11_BLEND_DESC xorBlendDesc{};
-    xorBlendDesc.RenderTarget[0].BlendEnable = TRUE;
-    xorBlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_INV_DEST_COLOR;
-    xorBlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_COLOR;
-    xorBlendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    xorBlendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    xorBlendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    xorBlendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    xorBlendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(device_->CreateBlendState(&xorBlendDesc, &cursorXorBlend_))) {
-        throw std::runtime_error("cursor xor blend state creation failed");
-    }
-
-    D3D11_SAMPLER_DESC samplerDesc{};
-    samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-    samplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-    samplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-    samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    if (FAILED(device_->CreateSamplerState(&samplerDesc, &cursorSampler_))) {
-        throw std::runtime_error("cursor sampler creation failed");
     }
 }
 
@@ -271,41 +156,21 @@ void DesktopDuplication::updateFrame() {
         return;
     }
 
-    bool shapeChanged = false;
     if (frameInfo.PointerShapeBufferSize > 0) {
-        shapeChanged = readPointerShape(duplication_.Get(), frameInfo.PointerShapeBufferSize);
-    }
-
-    // PointerPosition is only populated on pointer-generated frames
-    // (LastPresentTime == 0) and shape updates. On ordinary desktop-present
-    // frames DXGI reports Visible=0 at (0,0); trusting it would erase the
-    // cursor every time the desktop image changes, so the last pointer state
-    // is kept until a frame that actually carries pointer data arrives.
-    const bool pointerData =
-        frameInfo.LastPresentTime.QuadPart == 0 || frameInfo.PointerShapeBufferSize > 0;
-    bool pointerChanged = false;
-    if (pointerData) {
-        pointerChanged =
-            (frameInfo.PointerPosition.Visible != 0) != cursorVisible_ ||
-            (frameInfo.PointerPosition.Visible &&
-             (frameInfo.PointerPosition.Position.x != cursorX_ ||
-              frameInfo.PointerPosition.Position.y != cursorY_));
-        cursorVisible_ = frameInfo.PointerPosition.Visible != 0;
-        cursorX_ = frameInfo.PointerPosition.Position.x;
-        cursorY_ = frameInfo.PointerPosition.Position.y;
+        readPointerShape(duplication_.Get(), frameInfo.PointerShapeBufferSize);
     }
 
     // A zero present time means only the mouse pointer changed; such frames
-    // carry no desktop texture, so the resource can be null.
+    // carry no desktop texture, so the resource can be null. Pointer
+    // positions are deliberately ignored: the cursor is a render-time sprite
+    // whose position is sampled fresh at render rate, so pointer-only frames
+    // are not desktop changes and must not count as captures.
     const bool newImage =
         resource.Get() != nullptr &&
         (needsImage_ || frameInfo.LastPresentTime.QuadPart != 0) &&
         copyFrameTexture(resource.Get());
     if (newImage) {
         needsImage_ = false;
-    }
-    if (newImage || pointerChanged || shapeChanged) {
-        composeFrame();
         ++framesCaptured_;
     }
     duplication_->ReleaseFrame();
@@ -334,27 +199,11 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
         }
 
         baseTexture_.Reset();
-        if (FAILED(device_->CreateTexture2D(&copyDesc, nullptr, &baseTexture_))) {
-            return false;
-        }
-
-        // The composite is a pure GPU resource: it is never mapped, only
-        // CopyResource'd into and rendered out of. The dynamic usage and CPU
-        // access of the cross-device base texture must not leak into it -
-        // D3D11 rejects DYNAMIC usage combined with render-target binding,
-        // which silently killed every cross-device frame before this reset.
-        copyDesc.Usage = D3D11_USAGE_DEFAULT;
-        copyDesc.CPUAccessFlags = 0;
-        copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        compositeTexture_.Reset();
-        compositeSrv_.Reset();
-        compositeRtv_.Reset();
-        if (FAILED(device_->CreateTexture2D(&copyDesc, nullptr, &compositeTexture_)) ||
-            FAILED(device_->CreateShaderResourceView(compositeTexture_.Get(), nullptr, &compositeSrv_)) ||
-            FAILED(device_->CreateRenderTargetView(compositeTexture_.Get(), nullptr, &compositeRtv_))) {
-            compositeTexture_.Reset();
-            compositeSrv_.Reset();
-            compositeRtv_.Reset();
+        baseSrv_.Reset();
+        if (FAILED(device_->CreateTexture2D(&copyDesc, nullptr, &baseTexture_)) ||
+            FAILED(device_->CreateShaderResourceView(baseTexture_.Get(), nullptr, &baseSrv_))) {
+            baseTexture_.Reset();
+            baseSrv_.Reset();
             return false;
         }
         width_ = frameDesc.Width;
@@ -405,28 +254,6 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
     context_->Unmap(baseTexture_.Get(), 0);
     foreignContext_->Unmap(foreignStaging_.Get(), 0);
     return true;
-}
-
-// Rotates a BGRA bitmap one quarter turn clockwise. The cursor shape arrives
-// in the orientation of the rotated desktop, but compositing happens in the
-// panel's native texture space, so shape, hotspot and position all rotate the
-// same way the desktop content does.
-std::vector<uint8_t> rotateQuarterCw(
-    const std::vector<uint8_t>& src, uint32_t width, uint32_t height) {
-    std::vector<uint8_t> dst(src.size());
-    for (uint32_t y = 0; y < height; ++y) {
-        for (uint32_t x = 0; x < width; ++x) {
-            const uint32_t nx = height - 1 - y;
-            const uint32_t ny = x;
-            const uint8_t* spx = src.data() + (static_cast<size_t>(y) * width + x) * 4;
-            uint8_t* dpx = dst.data() + (static_cast<size_t>(ny) * height + nx) * 4;
-            dpx[0] = spx[0];
-            dpx[1] = spx[1];
-            dpx[2] = spx[2];
-            dpx[3] = spx[3];
-        }
-    }
-    return dst;
 }
 
 bool DesktopDuplication::readPointerShape(IDXGIOutputDuplication* duplication, uint32_t bufferSize) {
@@ -524,22 +351,14 @@ bool DesktopDuplication::readPointerShape(IDXGIOutputDuplication* duplication, u
         }
     }
 
+    // The shape stays in upright desktop orientation: the cursor is drawn as
+    // a scene sprite in panel space, which is desktop-oriented because the
+    // panel shader already un-rotates the captured content. DXGI delivers
+    // shapes in user-facing orientation, so no rotation is needed at all.
     uint32_t shapeWidth = srcW;
     uint32_t shapeHeight = outH;
     int32_t hotX = shapeInfo.HotSpot.x;
     int32_t hotY = shapeInfo.HotSpot.y;
-    for (uint32_t turn = 0; turn < quarterTurns_; ++turn) {
-        bgra = rotateQuarterCw(bgra, shapeWidth, shapeHeight);
-        if (hasXor) {
-            bgraXor = rotateQuarterCw(bgraXor, shapeWidth, shapeHeight);
-        }
-        const int32_t nhx = static_cast<int32_t>(shapeHeight) - 1 - hotY;
-        hotY = hotX;
-        hotX = nhx;
-        const uint32_t swap = shapeWidth;
-        shapeWidth = shapeHeight;
-        shapeHeight = swap;
-    }
 
     if (debugDumpEnabled()) {
         auto dumpLayer = [](const char* name, const std::vector<uint8_t>& px,
@@ -576,6 +395,7 @@ bool DesktopDuplication::readPointerShape(IDXGIOutputDuplication* duplication, u
     cursorHotX_ = hotX;
     cursorHotY_ = hotY;
     cursorValid_ = true;
+    ++cursorGeneration_;
     return true;
 }
 
@@ -611,110 +431,5 @@ bool DesktopDuplication::createCursorTexture(
     return true;
 }
 
-
-// Temporary diagnostic: dump the composite texture to verify cursor alpha.
-static void dumpCompositeDebug(ID3D11Device* device, ID3D11DeviceContext* context,
-                               ID3D11Texture2D* texture, int index) {
-    D3D11_TEXTURE2D_DESC desc{};
-    texture->GetDesc(&desc);
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    desc.MiscFlags = 0;
-    ComPtr<ID3D11Texture2D> staging;
-    if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return;
-    context->CopyResource(staging.Get(), texture);
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return;
-    char path[64];
-    std::snprintf(path, sizeof(path), "composite_%03d.bin", index);
-    FILE* f = nullptr;
-    fopen_s(&f, path, "wb");
-    if (f) {
-        for (UINT y = 0; y < desc.Height; ++y) {
-            fwrite(static_cast<const char*>(mapped.pData) + size_t{y} * mapped.RowPitch,
-                   1, desc.Width * 4, f);
-        }
-        fclose(f);
-    }
-    context->Unmap(staging.Get(), 0);
-}
-
-void DesktopDuplication::composeFrame() {
-    if (!baseTexture_ || !compositeTexture_) {
-        return;
-    }
-    context_->CopyResource(compositeTexture_.Get(), baseTexture_.Get());
-    if (!cursorVisible_ || !cursorValid_) {
-        return;
-    }
-
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context_->Map(cursorConstants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        return;
-    }
-    // The pointer position arrives in desktop coordinates; the texture is in
-    // the panel's native orientation. Rotate it exactly like the content:
-    // each clockwise quarter turn maps (x, y) to (height - 1 - y, x) inside
-    // the rotating rectangle.
-    int32_t px = cursorX_;
-    int32_t py = cursorY_;
-    int32_t rectWidth = static_cast<int32_t>(quarterTurns_ % 2 == 0 ? width_ : height_);
-    int32_t rectHeight = static_cast<int32_t>(quarterTurns_ % 2 == 0 ? height_ : width_);
-    for (uint32_t turn = 0; turn < quarterTurns_; ++turn) {
-        const int32_t nx = rectHeight - 1 - py;
-        py = px;
-        px = nx;
-        const int32_t swap = rectWidth;
-        rectWidth = rectHeight;
-        rectHeight = swap;
-    }
-    float* constants = static_cast<float*>(mapped.pData);
-    constants[0] = static_cast<float>(px - cursorHotX_);
-    constants[1] = static_cast<float>(py - cursorHotY_);
-    constants[2] = static_cast<float>(cursorWidth_);
-    constants[3] = static_cast<float>(cursorHeight_);
-    constants[4] = static_cast<float>(width_);
-    constants[5] = static_cast<float>(height_);
-    context_->Unmap(cursorConstants_.Get(), 0);
-
-    ID3D11RenderTargetView* rtv = compositeRtv_.Get();
-    context_->OMSetRenderTargets(1, &rtv, nullptr);
-    D3D11_VIEWPORT viewport{};
-    viewport.Width = static_cast<float>(width_);
-    viewport.Height = static_cast<float>(height_);
-    viewport.MaxDepth = 1.0f;
-    context_->RSSetViewports(1, &viewport);
-
-    context_->VSSetShader(cursorVs_.Get(), nullptr, 0);
-    context_->VSSetConstantBuffers(0, 1, cursorConstants_.GetAddressOf());
-    context_->PSSetShader(cursorPs_.Get(), nullptr, 0);
-    context_->PSSetConstantBuffers(0, 1, cursorConstants_.GetAddressOf());
-    context_->PSSetShaderResources(0, 1, cursorSrv_.GetAddressOf());
-    context_->PSSetSamplers(0, 1, cursorSampler_.GetAddressOf());
-    const float blendFactor[4] = {};
-    context_->OMSetBlendState(cursorBlend_.Get(), blendFactor, 0xffffffff);
-    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-    context_->IASetInputLayout(nullptr);
-    context_->Draw(4, 0);
-
-    if (cursorXorSrv_) {
-        context_->PSSetShaderResources(0, 1, cursorXorSrv_.GetAddressOf());
-        context_->OMSetBlendState(cursorXorBlend_.Get(), blendFactor, 0xffffffff);
-        context_->Draw(4, 0);
-    }
-
-    // The composite texture samples as a panel input later; unbind everything
-    // so render state never leaks across subsystems.
-    ID3D11ShaderResourceView* nullSrv = nullptr;
-    context_->PSSetShaderResources(0, 1, &nullSrv);
-    ID3D11RenderTargetView* nullRtv = nullptr;
-    context_->OMSetRenderTargets(1, &nullRtv, nullptr);
-    context_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-    static int dumpOnce = 0;
-    if (debugDumpEnabled() && dumpOnce++ == 0) {
-        dumpCompositeDebug(device_, context_, compositeTexture_.Get(), 0);
-    }
-}
 
 } // namespace glassdesk

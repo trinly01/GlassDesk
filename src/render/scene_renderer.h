@@ -22,6 +22,17 @@ struct SpatialPanel {
     ID3D11ShaderResourceView* texture = nullptr;
     // Quarter turns that bring the texture upright.
     uint32_t quarterTurns = 0;
+
+    // Cursor sprite overlay, drawn when cursorTexture is non-null. Positions
+    // are in panel UV space (0..1 over the upright desktop image): the sprite
+    // is rendered in scene space, so movement costs no capture work at all.
+    ID3D11ShaderResourceView* cursorTexture = nullptr;
+    ID3D11ShaderResourceView* cursorXorTexture = nullptr;
+    // Top-left corner and size of the cursor quad in panel UV.
+    float cursorU = 0.0f;
+    float cursorV = 0.0f;
+    float cursorSizeU = 0.0f;
+    float cursorSizeV = 0.0f;
 };
 
 // Draws the spatial wall through a D3D11PresentTarget.
@@ -43,8 +54,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vertexShader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> texturePixelShader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> patternPixelShader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> cursorPixelShader_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constantBuffer_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> cursorBlend_;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> cursorXorBlend_;
 };
 
 } // namespace glassdesk

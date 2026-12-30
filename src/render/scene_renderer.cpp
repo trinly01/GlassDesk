@@ -42,6 +42,12 @@ float4 TexturePS(PSInput input) : SV_Target {
     return float4(panelTexture.Sample(panelSampler, input.uv).rgb, 1.0);
 }
 
+// The cursor needs its real alpha for transparency; the panel content shader
+// above forces opaque.
+float4 CursorPS(PSInput input) : SV_Target {
+    return panelTexture.Sample(panelSampler, input.uv);
+}
+
 float gridLine(float value, float scale, float width) {
     float scaled = value * scale;
     float cell = abs(frac(scaled) - 0.5);
@@ -135,6 +141,7 @@ void SceneRenderer::initialize(ID3D11Device* device) {
     };
     createPixelShader("TexturePS", texturePixelShader_);
     createPixelShader("PatternPS", patternPixelShader_);
+    createPixelShader("CursorPS", cursorPixelShader_);
 
     const CD3D11_BUFFER_DESC constantDesc(
         sizeof(PanelConstants),
@@ -146,6 +153,30 @@ void SceneRenderer::initialize(ID3D11Device* device) {
     // The default sampler is trilinear with clamped addressing.
     const CD3D11_SAMPLER_DESC samplerDesc(D3D11_DEFAULT);
     checkHr(device->CreateSamplerState(&samplerDesc, &sampler_), "CreateSamplerState");
+
+    D3D11_BLEND_DESC blendDesc{};
+    blendDesc.RenderTarget[0].BlendEnable = TRUE;
+    blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    checkHr(device->CreateBlendState(&blendDesc, &cursorBlend_), "CreateBlendState");
+
+    // Inversion layer: src*(1-dst) + dst*(1-src) approximates the bitwise XOR
+    // the hardware cursor applies.
+    D3D11_BLEND_DESC xorBlendDesc{};
+    xorBlendDesc.RenderTarget[0].BlendEnable = TRUE;
+    xorBlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_INV_DEST_COLOR;
+    xorBlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_COLOR;
+    xorBlendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    xorBlendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    xorBlendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    xorBlendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    xorBlendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    checkHr(device->CreateBlendState(&xorBlendDesc, &cursorXorBlend_), "CreateXorBlendState");
 }
 
 void SceneRenderer::render(
@@ -175,26 +206,80 @@ void SceneRenderer::render(
     const Mat4 viewProj = Mat4::fromQuaternion(cameraOrientation.conjugate()) *
         Mat4::perspectiveFovLH(verticalFovRadians, width / height, 0.05f, 100.0f);
 
-    for (const SpatialPanel& panel : panels) {
-        Mat4 scale = Mat4::identity();
-        scale.m[0] = panel.widthMeters;
-        scale.m[5] = panel.heightMeters;
-        const Mat4 rotation = Mat4::fromQuaternion(
-            Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, panel.yawRadians));
-        const Mat4 world = scale * rotation * Mat4::translation(panel.center);
-
+    const auto drawQuad = [&](const Mat4& world, ID3D11PixelShader* shader,
+                              ID3D11ShaderResourceView* texture, uint32_t quarterTurns) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         checkHr(
             context->Map(constantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped),
             "Map(constants)");
         *static_cast<PanelConstants*>(mapped.pData) = {
-            world * viewProj, timeSeconds, panel.quarterTurns, {}};
+            world * viewProj, timeSeconds, quarterTurns, {}};
         context->Unmap(constantBuffer_.Get(), 0);
-
-        context->PSSetShader(
-            (panel.texture ? texturePixelShader_ : patternPixelShader_).Get(), nullptr, 0);
-        context->PSSetShaderResources(0, 1, &panel.texture);
+        context->PSSetShader(shader, nullptr, 0);
+        context->PSSetShaderResources(0, 1, &texture);
         context->Draw(4, 0);
+    };
+
+    const auto panelWorld = [](const SpatialPanel& panel, Mat4& rotation, Mat4& translation) {
+        Mat4 scale = Mat4::identity();
+        scale.m[0] = panel.widthMeters;
+        scale.m[5] = panel.heightMeters;
+        rotation = Mat4::fromQuaternion(
+            Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, panel.yawRadians));
+        translation = Mat4::translation(panel.center);
+        return scale * rotation * translation;
+    };
+
+    // Content pass first, cursor sprites second: there is no depth buffer, so
+    // draw order is the only ordering guarantee and every cursor must sit on
+    // top of every panel, including at panel edges.
+    for (const SpatialPanel& panel : panels) {
+        Mat4 rotation;
+        Mat4 translation;
+        const Mat4 world = panelWorld(panel, rotation, translation);
+        drawQuad(world,
+            (panel.texture ? texturePixelShader_ : patternPixelShader_).Get(),
+            panel.texture, panel.quarterTurns);
+    }
+
+    const float blendFactor[4] = {};
+    bool blendActive = false;
+    for (const SpatialPanel& panel : panels) {
+        if (panel.cursorTexture == nullptr || panel.texture == nullptr ||
+            panel.cursorSizeU <= 0.0f || panel.cursorSizeV <= 0.0f) {
+            continue;
+        }
+        // The cursor quad is built in the panel's local meter space: UV
+        // (0,0) is the panel's top-left, y grows downward in desktop
+        // orientation while the panel quad's local y grows upward.
+        const float leftX = (panel.cursorU - 0.5f) * panel.widthMeters;
+        const float topY = (0.5f - panel.cursorV) * panel.heightMeters;
+        const float spriteWidth = panel.cursorSizeU * panel.widthMeters;
+        const float spriteHeight = panel.cursorSizeV * panel.heightMeters;
+        const float centerX = leftX + spriteWidth * 0.5f;
+        const float centerY = topY - spriteHeight * 0.5f;
+
+        Mat4 scale = Mat4::identity();
+        scale.m[0] = spriteWidth;
+        scale.m[5] = spriteHeight;
+        Mat4 rotation;
+        Mat4 translation;
+        panelWorld(panel, rotation, translation);
+        const Mat4 world =
+            scale * Mat4::translation({centerX, centerY, 0.0f}) * rotation * translation;
+
+        context->OMSetBlendState(cursorBlend_.Get(), blendFactor, 0xffffffff);
+        blendActive = true;
+        drawQuad(world, cursorPixelShader_.Get(), panel.cursorTexture, 0);
+        if (panel.cursorXorTexture != nullptr) {
+            context->OMSetBlendState(cursorXorBlend_.Get(), blendFactor, 0xffffffff);
+            drawQuad(world, cursorPixelShader_.Get(), panel.cursorXorTexture, 0);
+        }
+    }
+    if (blendActive) {
+        context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        context->PSSetShaderResources(0, 1, &nullSrv);
     }
 }
 
