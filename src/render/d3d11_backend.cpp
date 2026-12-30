@@ -1,5 +1,6 @@
 #include "render/d3d11_backend.h"
 
+#include <cstdio>
 #include <format>
 #include <fstream>
 #include <stdexcept>
@@ -110,6 +111,14 @@ void D3D11PresentTarget::initialize(
     qpcFrequency_ = frequency.QuadPart;
     latchTimer_ = CreateWaitableTimerExW(
         nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (latchTimer_ == nullptr) {
+        // Without the high-resolution timer the pose latch degenerates to
+        // returning immediately, adding roughly one frame of latency to
+        // every present. Degraded but functional - make it diagnosable.
+        std::fprintf(stderr,
+            "warning: high-resolution latch timer unavailable; "
+            "pose latching adds about one frame of latency\n");
+    }
 }
 
 void D3D11PresentTarget::setTiming(uint32_t refreshHz, float latchMarginMs) {

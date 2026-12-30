@@ -171,6 +171,33 @@ inline std::string topologySignature() {
     return signature;
 }
 
+// Sleep() rounds up to the ~15.6 ms system timer tick, which would stretch
+// the idle poll to ~64 Hz and add up to ~12 ms of wake-up latency after
+// idle. A high-resolution waitable timer waits at sub-millisecond
+// precision and, unlike timeBeginPeriod, is unaffected by the Windows 11
+// occlusion-based timer throttling.
+void preciseSleepMs(double ms) {
+    static HANDLE timer = [] {
+        HANDLE handle = CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (handle == nullptr) {
+            handle = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        }
+        return handle;
+    }();
+    if (timer == nullptr) {
+        Sleep(static_cast<DWORD>(ms));
+        return;
+    }
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<LONGLONG>(ms * 10000.0);
+    if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        WaitForSingleObject(timer, static_cast<DWORD>(ms + 64));
+    } else {
+        Sleep(static_cast<DWORD>(ms));
+    }
+}
+
 template <typename Predicate>
 std::optional<DxgiOutputInfo> findOutput(const DxgiTopology& topology, Predicate matches) {
     for (const DxgiAdapterInfo& adapter : topology.adapters) {
@@ -852,6 +879,11 @@ void run(const Options& options) {
     std::vector<SpatialPanel> panelStorage;
     std::vector<size_t> panelBySource;
 
+    // Set whenever panel geometry or the capture set changes; the idle
+    // skip must never outlive a relayout or the new wall would sit
+    // unpresented until some unrelated activity woke the loop.
+    bool layoutDirty = true;
+
     const auto relayoutWorkspace = [&]() {
         // The glasses mirror the real workspace: every attached output except
         // the glasses themselves is captured - physical monitors included.
@@ -942,6 +974,7 @@ void run(const Options& options) {
         for (size_t i = 0; i < panelCount; ++i) {
             panelBySource[i] = i;
         }
+        layoutDirty = true;
     };
     relayoutWorkspace();
 
@@ -1288,7 +1321,12 @@ void run(const Options& options) {
         }
 
         OrientationSample sample;
-        const bool haveSample = tracking && tracker.buffer().latest(sample);
+        // A sample is only evidence of the current pose while it is fresh:
+        // after tracker loss the ring keeps serving its last entry, and an
+        // ungated stale sample would freeze the wall on an old orientation
+        // while still counting as "have sample" for every downstream check.
+        const bool haveSample = tracking && tracker.buffer().latest(sample) &&
+            (now.QuadPart - sample.qpcTicks) / ticksPerSecond < 0.1;
 
         // No recomposition when nothing changed: the last presented frame
         // persists on screen by itself, and the frame-latency waitable is
@@ -1342,11 +1380,21 @@ void run(const Options& options) {
                 break;
             }
         }
-        if (motionEma > 0.02f || chordSq(roughCamera, lastCamera) > 6e-7f) {
-            lastActiveSeconds = seconds;
+        if (haveSample) {
+            if (motionEma > 0.02f || chordSq(roughCamera, lastCamera) > 6e-7f) {
+                lastActiveSeconds = seconds;
+            }
+        } else {
+            // Without a fresh sample both motion signals are stale, not
+            // evidence of current motion: an ungated frozen motionEma or
+            // pose delta would pin lastActiveSeconds forever and hold the
+            // loop at full render rate on a static desktop. Decay the EMA
+            // so idle detection re-engages within about a second; real
+            // motion rebuilds it within milliseconds once samples return.
+            motionEma *= 0.98f;
         }
         const bool skipping = !sources.empty() && haveRendered && !recenter &&
-            !recorder.recording() && totalCaptured() == lastCaptured &&
+            !layoutDirty && !recorder.recording() && totalCaptured() == lastCaptured &&
             !cursorChanged && seconds - lastActiveSeconds > 0.4;
         if (skipping) {
             ++idleSkips;
@@ -1374,9 +1422,12 @@ void run(const Options& options) {
             idleSkips = 0;
         }
         if (skipping) {
-            Sleep(4);
+            preciseSleepMs(4.0);
             continue;
         }
+        // A frame is about to be presented; any pending layout change has
+        // now reached the screen.
+        layoutDirty = false;
 
         // Wait for a free frame slot before starting the frame. This anchors
         // the loop to frame retirement, so the pose latch, render and present
@@ -1387,7 +1438,10 @@ void run(const Options& options) {
         target.waitForFrameSlot(500);
         const int64_t latchTime = target.waitForLatch();
 
-        Quat camera;
+        // With no fresh sample, hold the last measured pose rather than
+        // snapping to the identity orientation: a frozen-but-correct wall
+        // beats a wall that jumps to face forward during a tracking gap.
+        Quat camera = lastCamera;
         if (haveSample) {
             const double horizon = predictMs / 1000.0 +
                 static_cast<double>(latchTime + target.pacer().latency() - sample.qpcTicks) /
