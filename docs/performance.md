@@ -86,6 +86,30 @@ Because the target is a handheld PC, optimization includes battery use:
 - define idle as no cursor movement, no content change, and no window occlusion/mode change. Head movement is not idle because tracking requires continued composition;
 - avoid recomposition when neither capture nor head pose changed, unless presentation timing requires it.
 
+## Power and thermals (measured 2026-12-31)
+
+The mobile scenario is the product's reason to exist, so the compositor's
+marginal cost was measured on the production configuration (five-output
+wall, 120 Hz, live content):
+
+- Process CPU: ~2.4% of total system capacity sustained (~38% of one core on the test machine's 16 threads).
+- GPU 3D engine (the AMD iGPU driving the glasses output): avg 13.4%, max 26% of one engine over a 20-second window with motion on screen.
+- Idle with a static desktop and a still head: near zero by construction - the render loop skips recomposition entirely when neither capture nor pose changes.
+
+Interpretation: at 13% of a single GPU engine the compositor is a minor
+power contributor; the glasses' own microdisplays dominate the mobile
+power budget regardless. WMI BatteryStatus discharge-rate reporting is
+unpopulated on this platform (Modern Standby), so whole-system milliwatt
+attribution was not measurable - the engine-utilization numbers above are
+the actionable proxy.
+
+Consequence for prioritization: dirty-rectangle capture optimization
+remains unimplemented by choice, not oversight. It would cut memory
+bandwidth during partial-screen updates, but at the measured GPU load the
+expected battery win does not justify the plumbing complexity today. It
+stays on the roadmap as the first optimization to revisit if a future
+measurement (busier wall, higher refresh, hotter thermals) says otherwise.
+
 ## Text clarity budget
 
 Performance is meaningless if text is unreadable. The governing metric is character visual angle: ISO 9241-303 sets 16 arcminutes as the minimum and 20-22 as the recommendation for sustained reading. The hardware ceiling is fixed - at 40.6 degrees horizontal the display resolves 1.27 arcminutes per pixel - so the budget arithmetic is exact:

@@ -44,13 +44,13 @@ Done:
 
 - Cross-GPU transfer measured; cross-vendor zero-copy proven impossible, CPU path measured and in production.
 - Idle behavior: no recomposition when nothing changes; static desktop plus still head costs near zero.
+- Power/thermal benchmark on the production configuration: ~2.4% system CPU and ~13% of one GPU 3D engine sustained at 120 Hz with live content (docs/performance.md).
 
 Pending:
 
 - WGC fallback/per-window capture evaluation.
 - Independent-flip/tearing tuning.
-- Power/thermal benchmark on battery.
-- Dirty-rect end-to-end optimization (capture currently copies full frames).
+- Dirty-rect end-to-end optimization (capture currently copies full frames) - deferred by measurement: the benchmark above shows GPU load too low to justify the plumbing today; revisit if a busier wall or hotter thermals say otherwise.
 
 ## Phase 6 - product polish — partial
 
