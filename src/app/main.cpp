@@ -5,10 +5,12 @@
 // late-latches fused head orientation from a dedicated IMU thread.
 
 #include "capture/desktop_duplication.h"
+#include "display/virtual_display_backend.h"
 #include "core/math3d.h"
 #include "platform/dxgi_topology.h"
 #include "render/d3d11_backend.h"
 #include "render/scene_renderer.h"
+#include "render/wall_layout.h"
 #include "tracking/imu_tracker.h"
 #include "tracking/view_orientation.h"
 
@@ -47,6 +49,7 @@ BOOL WINAPI consoleControlHandler(DWORD controlType) {
 struct Options {
     std::wstring outputName;   // empty: auto-detect XREAL output
     std::wstring captureName;  // empty: auto-pick
+    uint32_t virtualCount = 0;  // nonzero: attach this many virtual displays
     bool noCapture = false;
     bool noTracking = false;
     bool record = false;
@@ -66,6 +69,7 @@ void printUsage() {
         L"  --output \\\\.\\DISPLAY2   render to this output instead of auto-detecting\n"
         L"  --capture \\\\.\\DISPLAY1  capture this output into the central panel\n"
         L"  --no-capture            procedural test panel instead of desktop capture\n"
+        L"  --virtual N             attach N virtual displays as a curved wall\n"
         L"  --no-tracking           render without the IMU (static wall)\n"
         L"  --record                start frame recording immediately (diagnostics)\n"
         L"  --fov-deg N             vertical field of view in degrees (default 23.5)\n"
@@ -100,6 +104,8 @@ bool parseOptions(int argc, wchar_t* argv[], Options& options) {
             options.outputName = value;
         } else if (arg == L"--capture") {
             options.captureName = value;
+        } else if (arg == L"--virtual") {
+            options.virtualCount = static_cast<uint32_t>(_wtoi(value));
         } else if (arg == L"--fov-deg") {
             options.verticalFovDeg = static_cast<float>(_wtof(value));
         } else if (arg == L"--predict-ms") {
@@ -271,6 +277,29 @@ private:
     int index_ = 0;
 };
 
+// One captured desktop output feeding one wall panel.
+struct CaptureSource {
+    DesktopDuplication duplication;
+    std::wstring deviceName;
+};
+
+// Detaches every GlassDesk-owned virtual display when the run ends, however
+// it ends. Windows migrates stranded windows back to the remaining displays
+// when an output leaves the desktop, so the user is never locked out.
+class VirtualDisplayGuard {
+public:
+    ~VirtualDisplayGuard() {
+        for (const std::wstring& name : attached_) {
+            VirtualDisplayBackend::detach(name);
+            VirtualDisplayBackend::unmarkOwned(name);
+        }
+    }
+    void add(const std::wstring& name) { attached_.push_back(name); }
+
+private:
+    std::vector<std::wstring> attached_;
+};
+
 void run(const Options& options) {
     const DxgiTopology topology = enumerateDxgiTopology();
     const auto output = findOutput(topology, [&](const auto&, const DxgiOutputInfo& candidate) {
@@ -335,22 +364,88 @@ void run(const Options& options) {
         }
     }
 
-    DesktopDuplication duplication;
-    if (captureOutput) {
-        try {
-            duplication.initialize(target.device(), target.context(), captureOutput->deviceName);
-            std::wcout << L"Capturing " << captureOutput->deviceName << L"\n";
-        } catch (const std::exception& error) {
-            std::cerr << "capture unavailable, showing the test pattern: " << error.what() << "\n";
-            captureOutput.reset();
+    // Virtual mode: attach GlassDesk-owned virtual displays before capture
+    // setup. Orphans from a crashed previous run are released first, so
+    // restarting never accumulates invisible desktops.
+    VirtualDisplayGuard virtualGuard;
+    std::vector<std::wstring> virtualNames;
+    if (options.virtualCount > 0) {
+        for (const std::wstring& orphan : VirtualDisplayBackend::orphanedOutputs()) {
+            std::wcerr << L"releasing orphaned virtual display " << orphan << L"\n";
+            VirtualDisplayBackend::detach(orphan);
+            VirtualDisplayBackend::unmarkOwned(orphan);
+        }
+        const auto virtualOutputs = VirtualDisplayBackend::enumerateOutputs();
+        const bool anyConnected = std::ranges::any_of(virtualOutputs,
+            [](const VirtualOutputInfo& info) { return info.monitorConnected; });
+        if (!anyConnected) {
+            std::cerr << "no virtual display monitors available; is the driver "
+                         "installed? (scripts/install-vdd.ps1)\n";
+        }
+        int32_t x = VirtualDisplayBackend::freeDesktopX();
+        for (const VirtualOutputInfo& info : virtualOutputs) {
+            if (virtualNames.size() >= options.virtualCount) {
+                break;
+            }
+            if (!info.monitorConnected || info.attachedToDesktop) {
+                continue;
+            }
+            if (!VirtualDisplayBackend::attach(info.deviceName, 1920, 1080, 120, x, 0)) {
+                std::wcerr << L"failed to attach " << info.deviceName << L"\n";
+                continue;
+            }
+            VirtualDisplayBackend::markOwned(info.deviceName);
+            virtualGuard.add(info.deviceName);
+            virtualNames.push_back(info.deviceName);
+            std::wcout << L"attached virtual display " << info.deviceName << L"\n";
+            x += 1920;
         }
     }
 
-    // Default productivity layout: one large central panel. Distances in meters.
-    SpatialPanel panels[1];
-    panels[0].center = {0.0f, 0.0f, 2.2f};
-    panels[0].widthMeters = 1.55f;
-    panels[0].heightMeters = 0.87f;
+    // Capture sources in workspace order: source 0 is the primary panel.
+    std::vector<CaptureSource> sources;
+    const auto addSource = [&](const std::wstring& deviceName) {
+        CaptureSource source;
+        source.deviceName = deviceName;
+        try {
+            source.duplication.initialize(target.device(), target.context(), deviceName);
+            std::wcout << L"capturing " << deviceName << L"\n";
+            sources.push_back(std::move(source));
+        } catch (const std::exception& error) {
+            std::cerr << "capture unavailable for one output: " << error.what() << "\n";
+        }
+    };
+    if (!virtualNames.empty()) {
+        for (const std::wstring& name : virtualNames) {
+            addSource(name);
+        }
+    } else if (captureOutput) {
+        addSource(captureOutput->deviceName);
+    }
+
+    // Wall order left-to-right: the primary source sits in the center slot,
+    // later sources alternate right and left around it.
+    std::vector<size_t> wallOrder;
+    if (!sources.empty()) {
+        wallOrder.push_back(0);
+        for (size_t i = 1; i < sources.size(); ++i) {
+            if (i % 2 == 1) {
+                wallOrder.push_back(i);
+            } else {
+                wallOrder.insert(wallOrder.begin(), i);
+            }
+        }
+    }
+    // With no capture at all there is still one central panel, so the
+    // procedural test pattern keeps its role as the fallback visual.
+    const size_t panelCount = wallOrder.empty() ? 1 : wallOrder.size();
+    std::vector<std::pair<float, float>> sizes(panelCount, {1.55f, 0.87f});
+    std::vector<SpatialPanel> panelStorage = arrangeCurvedWall(sizes);
+    // panelBySource[sourceIndex] indexes panelStorage.
+    std::vector<size_t> panelBySource(sources.size());
+    for (size_t slot = 0; slot < wallOrder.size(); ++slot) {
+        panelBySource[wallOrder[slot]] = slot;
+    }
 
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
@@ -405,6 +500,14 @@ void run(const Options& options) {
         return same < flipped ? same : flipped;
     };
 
+    const auto totalCaptured = [&]() {
+        uint64_t total = 0;
+        for (const CaptureSource& source : sources) {
+            total += source.duplication.framesCaptured();
+        }
+        return total;
+    };
+
     while (!g_quit) {
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
@@ -433,14 +536,15 @@ void run(const Options& options) {
 
         // Capture polling is cheap and non-blocking, and must keep running
         // even while idle or new desktop frames would never be noticed.
-        if (captureOutput) {
-            duplication.updateFrame();
-            if (duplication.texture() != nullptr) {
-                SpatialPanel& panel = panels[0];
-                panel.texture = duplication.texture();
-                panel.quarterTurns = duplication.quarterTurns();
-                float aspect = static_cast<float>(duplication.height()) /
-                    static_cast<float>(duplication.width());
+        for (size_t i = 0; i < sources.size(); ++i) {
+            CaptureSource& source = sources[i];
+            source.duplication.updateFrame();
+            if (source.duplication.texture() != nullptr) {
+                SpatialPanel& panel = panelStorage[panelBySource[i]];
+                panel.texture = source.duplication.texture();
+                panel.quarterTurns = source.duplication.quarterTurns();
+                float aspect = static_cast<float>(source.duplication.height()) /
+                    static_cast<float>(source.duplication.width());
                 if (panel.quarterTurns % 2 != 0) {
                     aspect = 1.0f / aspect;
                 }
@@ -481,8 +585,8 @@ void run(const Options& options) {
         if (motionEma > 0.02f || chordSq(roughCamera, lastCamera) > 6e-7f) {
             lastActiveSeconds = seconds;
         }
-        const bool skipping = captureOutput && haveRendered && !recenter &&
-            !recorder.recording() && duplication.framesCaptured() == lastCaptured &&
+        const bool skipping = !sources.empty() && haveRendered && !recenter &&
+            !recorder.recording() && totalCaptured() == lastCaptured &&
             seconds - lastActiveSeconds > 0.4;
         if (skipping) {
             ++idleSkips;
@@ -501,7 +605,7 @@ void run(const Options& options) {
                 static_cast<double>(motionEma),
                 static_cast<unsigned long long>(stats.sensorPackets),
                 static_cast<unsigned long long>(stats.deviceTimestampGaps),
-                static_cast<unsigned long long>(duplication.framesCaptured()));
+                static_cast<unsigned long long>(totalCaptured()));
             statsStart = seconds;
             statsFrames = 0;
             idleSkips = 0;
@@ -584,12 +688,12 @@ void run(const Options& options) {
         }
 
         haveRendered = true;
-        lastCaptured = duplication.framesCaptured();
+        lastCaptured = totalCaptured();
         lastRenderSeconds = seconds;
 
         renderer.render(
             target, camera, options.verticalFovDeg * 3.14159265f / 180.0f,
-            static_cast<float>(seconds), panels);
+            static_cast<float>(seconds), panelStorage);
         recorder.record(target, seconds, camera, sample.orientation);
         target.present(latchTime);
         ++statsFrames;
