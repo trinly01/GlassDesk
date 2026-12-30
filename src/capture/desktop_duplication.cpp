@@ -366,13 +366,6 @@ bool DesktopDuplication::readPointerShape(IDXGIOutputDuplication* duplication, u
     std::vector<uint8_t> bgra(static_cast<size_t>(srcW) * outH * 4, 0);
     std::vector<uint8_t> bgraXor;
     bool hasXor = false;
-    static int shapeLog = 0;
-    if (shapeLog < 20) {
-        ++shapeLog;
-        fprintf(stderr, "shape type=%d %ux%u pitch=%u hotspot %ld,%ld\n",
-            (int)shapeInfo.Type, (unsigned)srcW, (unsigned)srcH,
-            (unsigned)pitch, (long)shapeInfo.HotSpot.x, (long)shapeInfo.HotSpot.y);
-    }
 
     if (mono) {
         bgraXor.assign(bgra.size(), 0);

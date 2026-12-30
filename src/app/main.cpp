@@ -387,7 +387,15 @@ void run(const Options& options) {
             if (virtualNames.size() >= options.virtualCount) {
                 break;
             }
-            if (!info.monitorConnected || info.attachedToDesktop) {
+            if (!info.monitorConnected) {
+                continue;
+            }
+            if (info.attachedToDesktop) {
+                // Already part of the desktop: adopt it as a capture source
+                // without taking ownership. It stays attached when GlassDesk
+                // exits, so a workspace the user arranged persists.
+                virtualNames.push_back(info.deviceName);
+                std::wcout << L"using attached virtual display " << info.deviceName << L"\n";
                 continue;
             }
             if (!VirtualDisplayBackend::attach(info.deviceName, 1920, 1080, 120, x, 0)) {

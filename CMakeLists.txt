@@ -72,3 +72,6 @@ endif()
 
 add_executable(glassdesk-layout-tests tests/test_layout.cpp)
 target_link_libraries(glassdesk-layout-tests PRIVATE glassdesk-render)
+
+add_executable(glassdesk-vddsetup src/setup/create_root_device.cpp)
+target_link_libraries(glassdesk-vddsetup PRIVATE setupapi newdev)
