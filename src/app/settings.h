@@ -21,6 +21,8 @@ struct AppSettings {
     float wallDistanceMeters = 2.2f;
     // One-shot: the driver-install guidance notification has been shown.
     bool driverPromptShown = false;
+    // One-shot: the display-scaling readability guidance has been shown.
+    bool scalingPromptShown = false;
 };
 
 inline std::wstring settingsDirectory() {
@@ -57,6 +59,8 @@ inline AppSettings loadSettings() {
             settings.wallDistanceMeters = static_cast<float>(std::atof(value.c_str()));
         } else if (key == "driverPromptShown") {
             settings.driverPromptShown = value == "1";
+        } else if (key == "scalingPromptShown") {
+            settings.scalingPromptShown = value == "1";
         }
     }
     return settings;
@@ -67,6 +71,7 @@ inline void saveSettings(const AppSettings& settings) {
     file << "virtualCount=" << settings.virtualCount << "\n";
     file << "wallDistance=" << settings.wallDistanceMeters << "\n";
     file << "driverPromptShown=" << (settings.driverPromptShown ? 1 : 0) << "\n";
+    file << "scalingPromptShown=" << (settings.scalingPromptShown ? 1 : 0) << "\n";
 }
 
 // Start-with-Windows: presence of the Run key entry is the setting.

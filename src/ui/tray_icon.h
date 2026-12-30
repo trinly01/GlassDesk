@@ -143,7 +143,7 @@ public:
         } distances[] = {
             {1.6f, L"Near (larger panels)"},
             {2.2f, L"Default"},
-            {3.2f, L"Far (smaller panels)"},
+            {2.8f, L"Far (smaller panels)"},
         };
         for (uint32_t i = 0; i < 3; ++i) {
             const bool current = std::fabs(wallDistanceMeters - distances[i].meters) < 0.05f;

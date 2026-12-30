@@ -32,6 +32,10 @@ Tray menu:
 
 Topology arrangement, resolution, orientation and primary selection are edited in Windows Settings — the wall mirrors them live, deliberately.
 
+## Getting readable text
+
+The single most impactful adjustment is **Windows display scaling**, not any wall setting. The arithmetic is fixed by the hardware: at the default pixel-parity wall distance, 100%-scale text subtends only ~13 arcminutes — below the ISO 9241-303 minimum of 16. Set scaling to **125–150%** in Windows Settings → Display for each monitor you read from. Virtual monitors can always run 150%: nothing physical depends on them. Wall zoom then trades field coverage against magnification softness around that anchor. The reasoning and citations are in `docs/research-decisions.md` (D14).
+
 The tray icon is the status indicator: dimmed while waiting for the glasses, full color when the workspace is live. Diagnostics: `%LOCALAPPDATA%\GlassDesk\glassdesk.log` is readable while running; `--console` attaches logs to the parent terminal instead.
 
 Command-line flags: `--output`, `--capture`, `--no-capture`, `--virtual N`, `--no-tracking`, `--fov-deg`, `--predict-ms`, `--latch-margin-ms`, `--record`, `--console`, `--help`.

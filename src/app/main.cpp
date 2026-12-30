@@ -446,6 +446,7 @@ std::atomic<int> g_pendingWallDistanceCm = -1;
 // First-run driver guidance: the shell sets it when the driver is missing
 // and the prompt was never shown; the tray thread displays it once.
 std::atomic<bool> g_driverPromptWanted = false;
+std::atomic<bool> g_scalingPromptWanted = false;
 
 struct TrayThreadState {
     glassdesk::TrayIcon tray;
@@ -501,7 +502,7 @@ LRESULT CALLBACK trayWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             }
             if (LOWORD(wParam) >= kCmdWallDistanceBase &&
                 LOWORD(wParam) <= kCmdWallDistanceBase + 2) {
-                static constexpr int kPresetCm[] = {160, 220, 320};
+                static constexpr int kPresetCm[] = {160, 220, 280};
                 g_pendingWallDistanceCm =
                     kPresetCm[LOWORD(wParam) - kCmdWallDistanceBase];
                 return 0;
@@ -548,6 +549,12 @@ void trayThreadMain() {
         state.tray.showNotification(L"GlassDesk setup",
             L"Virtual monitors need the display driver: right-click this icon and "
             L"choose Install / repair virtual display driver.");
+    }
+    if (g_scalingPromptWanted.exchange(false)) {
+        state.tray.showNotification(L"GlassDesk: sharper text",
+            L"Wall zoom cannot beat the pixel budget. For comfortable text, set "
+            L"scaling to 125-150% in Windows Settings > Display. Virtual monitors "
+            L"can always run 150% - nothing physical depends on them.");
     }
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0)) {
@@ -1456,6 +1463,18 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
         if (!trayShowsConnected) {
             trayShowsConnected = true;
             postTrayStatus(true);
+        }
+        {
+            // Readability guidance fires once per install, at the first
+            // activation - the only moment it is actionable. Display scaling
+            // is the dominant text-comfort lever (research D14) and no wall
+            // setting substitutes for it.
+            AppSettings settings = loadSettings();
+            if (!settings.scalingPromptShown) {
+                settings.scalingPromptShown = true;
+                saveSettings(settings);
+                g_scalingPromptWanted = true;
+            }
         }
         const double activatedAt = static_cast<double>(GetTickCount64()) / 1000.0;
         try {

@@ -204,3 +204,16 @@ References:
 - Ko, Mohapatra, Bailey, Sheedy, Rempel - Font Size and Reflective Glare, HFES 2012
 - MIL-STD-1472F display legibility guidance via FAA HFDS chapter 5
 - https://docs.immersed.com/faq/tips-to-improving-screen-clarity/
+
+## D15. What the evidence rejected: angular compression and EDID scaling leverage
+
+**Decision:** Do not implement angular compression of wide walls, and do not pursue EDID physical-size tuning through the current virtual display driver.
+
+**Evidence, gathered 2026-12-30:**
+
+1. **Compression is geometrically self-defeating for a readability-first product.** Angular position and angular size are locked together: compressing the positions of far panels without overlap requires shrinking their angular size proportionally - which degrades text on exactly the panels the user turns toward in order to read. Splitting the difference (moderate position compression plus moderate shrink) is fisheye-interface thinking applied to a medium where the user can simply rotate their head. No surveyed product compresses: XREAL Nebula uses fixed sparse placement, Immersed uses free user placement, and physical multi-monitor battlestations are the literal reference experience. Panels at 60-80 degrees are reached by head rotation, within the comfortable occasional range, and the wall's spatial faithfulness - the product's core identity - stays exact. The earlier architecture-doc claim that compression existed was documentation ahead of implementation and has been removed.
+2. **EDID physical-size tuning is not available.** The idea: declare virtual monitors as small physical panels (laptop-class ~13 inches at 1080p) so Windows treats them as high-DPI and offers or applies 150% scaling by default. The vdd_settings.xml schema contains monitor_emulation/physical_width_mm/physical_height_mm keys, but the file's own analysis notes they are loaded and never used - the driver hardcodes EDID dimensions. Leverage would require a driver fork, which is disproportionate for a setting the user can apply once in Windows Settings. Recorded here so the idea is not re-researched.
+3. **The far zoom preset was corrected from 3.2 m to 2.8 m.** At 3.2 m, 100%-scale text subtends ~9 arcminutes - below even the 10-arcminute non-critical floor - making the preset an attractive nuisance for productivity. 2.8 m keeps the overview value while sitting at the edge of usefulness.
+4. **Readability guidance is delivered at first activation** as a one-shot tray notification, because that is the only moment the advice is actionable: scaling must be set in Windows Settings per display, and the first activation is when the user first has something to read.
+
+**Confidence:** High on the compression geometry - it is arithmetic, not taste. Medium on the preset boundary, which individual preference may legitimately override; the hotkey zoom range still permits 4.5 m for users who want it.
