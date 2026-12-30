@@ -338,6 +338,13 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
             return false;
         }
 
+        // The composite is a pure GPU resource: it is never mapped, only
+        // CopyResource'd into and rendered out of. The dynamic usage and CPU
+        // access of the cross-device base texture must not leak into it -
+        // D3D11 rejects DYNAMIC usage combined with render-target binding,
+        // which silently killed every cross-device frame before this reset.
+        copyDesc.Usage = D3D11_USAGE_DEFAULT;
+        copyDesc.CPUAccessFlags = 0;
         copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
         compositeTexture_.Reset();
         compositeSrv_.Reset();
