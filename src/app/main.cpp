@@ -884,6 +884,35 @@ void run(const Options& options) {
     // unpresented until some unrelated activity woke the loop.
     bool layoutDirty = true;
 
+    // Rebuilds the wall panels from the sources' stored desktop geometry.
+    // Zoom calls this directly: it changes only the arrangement math, so
+    // paying for a full topology enumeration - which scans every display
+    // mode of every output, tens of milliseconds - per keypress would be
+    // pure waste.
+    const auto arrangePanels = [&]() {
+        const size_t panelCount = sources.empty() ? 1 : sources.size();
+        std::vector<TopologyPanelInput> topoInputs(panelCount);
+        constexpr float kMetersPerPixel = 1.55f / 1920.0f;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            TopologyPanelInput& input = topoInputs[i];
+            input.widthMeters = static_cast<float>(sources[i].pixelWidth) * kMetersPerPixel;
+            input.heightMeters = static_cast<float>(sources[i].pixelHeight) * kMetersPerPixel;
+            input.desktopCenterX = sources[i].desktopCenterX;
+            input.desktopCenterY = sources[i].desktopCenterY;
+            input.pixelWidth = sources[i].pixelWidth;
+            input.isPrimary = sources[i].isPrimary;
+        }
+        WallLayoutParams wallParams;
+        wallParams.distanceMeters = wallDistanceMeters;
+        panelStorage = arrangeTopologyWall(topoInputs, wallParams);
+        // arrangeTopologyWall returns one panel per source in source order.
+        panelBySource.assign(panelCount, 0);
+        for (size_t i = 0; i < panelCount; ++i) {
+            panelBySource[i] = i;
+        }
+        layoutDirty = true;
+    };
+
     const auto relayoutWorkspace = [&]() {
         // The glasses mirror the real workspace: every attached output except
         // the glasses themselves is captured - physical monitors included.
@@ -948,33 +977,13 @@ void run(const Options& options) {
             }
         }
 
-        const size_t panelCount = sources.empty() ? 1 : sources.size();
-        std::vector<TopologyPanelInput> topoInputs(panelCount);
-        constexpr float kMetersPerPixel = 1.55f / 1920.0f;
-        for (size_t i = 0; i < sources.size(); ++i) {
-            TopologyPanelInput& input = topoInputs[i];
-            input.widthMeters = static_cast<float>(sources[i].pixelWidth) * kMetersPerPixel;
-            input.heightMeters = static_cast<float>(sources[i].pixelHeight) * kMetersPerPixel;
-            input.desktopCenterX = sources[i].desktopCenterX;
-            input.desktopCenterY = sources[i].desktopCenterY;
-            input.pixelWidth = sources[i].pixelWidth;
-            input.isPrimary = sources[i].isPrimary;
-        }
         for (size_t i = 0; i < sources.size(); ++i) {
             std::printf("topology: %ls center=(%.0f,%.0f) %ux%u%s\n",
                 sources[i].deviceName.c_str(), sources[i].desktopCenterX,
                 sources[i].desktopCenterY, sources[i].pixelWidth, sources[i].pixelHeight,
                 sources[i].isPrimary ? " PRIMARY" : "");
         }
-        WallLayoutParams wallParams;
-        wallParams.distanceMeters = wallDistanceMeters;
-        panelStorage = arrangeTopologyWall(topoInputs, wallParams);
-        // arrangeTopologyWall returns one panel per source in source order.
-        panelBySource.assign(panelCount, 0);
-        for (size_t i = 0; i < panelCount; ++i) {
-            panelBySource[i] = i;
-        }
-        layoutDirty = true;
+        arrangePanels();
     };
     relayoutWorkspace();
 
@@ -1187,15 +1196,16 @@ void run(const Options& options) {
             relayoutWorkspace();
         }
 
-        // Zoom changes only re-run the arrangement math: capture objects,
-        // textures and panels all survive, so zooming is free of flicker.
+        // Zoom changes only the arrangement math: capture objects,
+        // textures, sources and panels all survive, so zooming is free of
+        // flicker - and free of a topology enumeration per keypress.
         const auto applyWallDistance = [&](float meters) {
             wallDistanceMeters = std::clamp(meters, 1.4f, 4.5f);
             g_wallDistanceCm = static_cast<int>(wallDistanceMeters * 100.0f + 0.5f);
             AppSettings settings = loadSettings();
             settings.wallDistanceMeters = wallDistanceMeters;
             saveSettings(settings);
-            relayoutWorkspace();
+            arrangePanels();
         };
         // Multiplicative steps feel uniform; twelve percent per keypress.
         if (zoomInRequested || zoomOutRequested) {
