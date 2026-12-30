@@ -1,113 +1,73 @@
 # GlassDesk roadmap
 
-## Phase 0 - hardware and topology probe
+Status legend: **done** means validated on the target machine; **partial** means the core exists with known gaps.
 
-Deliverables:
+## Phase 0 - hardware and topology probe — done
 
-- Enumerate XREAL HID interfaces, including interface number, usage page/usage, path, and report metadata.
-- Query read-only MCU state.
-- Enumerate DXGI adapters/outputs, identify the GPU driving the glasses, and list the refresh modes actually exposed by the glasses output.
-- Measure IMU stream rate, jitter, noise, axis scale/sign plausibility, and dropped reports only in an explicit streaming mode.
-- Verify that IMU streaming is stopped on normal exit and console-close/Ctrl-C paths.
-- Unit-test packet encoding/decoding and CRC32.
+Validated on the target Air 2 Pro: HID enumeration, read-only MCU queries, adapter/output ownership, 60/90/120 Hz mode exposure, ~1 kHz IMU streaming with zero gaps, factory calibration retrieval. See `docs/hardware-validation.md`.
 
-Exit criteria:
+## Phase 1 - presentation harness — done
 
-- Probe works on the user's Air 2 Pro.
-- HID read/write behavior validated on Windows.
-- Adapter/output ownership report matches reality.
-- Available glasses refresh modes are recorded before committing the presentation harness to 120 Hz.
-- Baseline behavior around display sleep/hotplug is documented enough to design the tracking fallback trigger.
-
-## Phase 1 - presentation harness
-
-Deliverables:
-
-- Win32 borderless/fullscreen output window on the glasses display.
-- D3D11 device created on the output-owning adapter.
+- Win32 borderless output window on the glasses display.
+- D3D11 device created on the output-owning adapter (AMD 890M).
 - Waitable flip-model swapchain, frame latency 1.
-- Test pattern rendered at native resolution and configurable refresh.
-- Present/frame statistics logging.
-- Minimal cross-adapter shared-texture/import experiment so NVIDIA-to-AMD viability is measured before the capture architecture depends on it.
+- 120 Hz presentation with measured ~4.7 ms pose-to-photon latency.
+- Cross-adapter experiment run: cross-vendor shared textures measured to fail (E_INVALIDARG), which shaped the capture architecture.
 
-Exit criteria:
+## Phase 2 - tracking harness — done
 
-- Stable 120 Hz test pattern.
-- No cross-GPU present path.
-- PresentMon baseline recorded.
+- Dedicated IMU thread, ~1000 Hz sustained.
+- Madgwick-style gyro+accel fusion with adaptive stationary bias estimation.
+- Recenter hotkey (Ctrl+Alt+R) that absorbs constant sensor-frame error.
+- Orientation ring buffer, late-latch at frame-slot time, short-horizon prediction.
+- Adaptive low-pass pose filter (1€-style on SO(3)): heavy smoothing while still, nearly unfiltered in motion.
 
-## Phase 2 - tracking harness
+## Phase 3 - desktop capture — done
 
-Deliverables:
-
-- Dedicated IMU thread.
-- Calibration/blob retrieval or graceful fallback.
-- Madgwick/Mahony gyro+accel fusion.
-- Adaptive stationary gyro bias estimation.
-- Recenter hotkey.
-- Orientation ring buffer and late-latch API.
-- Moving test scene in the presentation harness.
-
-Exit criteria:
-
-- Stable 3DoF head-tracked scene.
-- No visible drift explosion over a normal work session.
-- Measured motion-to-photon baseline.
-
-## Phase 3 - single-screen desktop capture
-
-Deliverables:
-
-- DXGI Desktop Duplication capture of one monitor.
-- Dirty/move rect accounting and cursor composition.
-- Captured monitor rendered as one spatial panel.
+- DXGI Desktop Duplication per output on the output-owning adapter.
 - Access-loss and mode-change recovery.
+- Static desktops cost no capture work; frames arrive only on change.
+- Cursor decoupled from capture entirely: shape from duplication metadata, position sampled per render frame, drawn as a scene sprite. (The original in-texture compositing was built, measured to cost a full-frame copy per mouse move, and replaced.)
 
-Exit criteria:
+## Phase 4 - real multi-monitor workspace — done
 
-- Readable desktop panel.
-- Static desktop does not cause continuous unnecessary capture work.
-- Capture survives resolution/monitor hotplug changes.
+- `VirtualDisplayBackend`: detection, attach/detach, ownership markers, orphan cleanup after crashes.
+- VirtualDrivers VDD 26.12.3 vendored, installed by `scripts/install-vdd.ps1` (or the tray menu), configured AMD-pinned: virtual outputs enumerate on the AMD adapter itself, so capture is zero-copy.
+- Foreign-adapter outputs (the NVIDIA eGPU monitor) capture through a measured CPU transfer path (~1.2 ms per 1080p frame).
+- Topology-faithful curved wall: panel positions reproduce the actual Windows display arrangement, primary anchored dead-center.
+- Hot reload: a background watcher detects every topology change kind (rearrangement, resolution, hotplug, primary reassignment) with a debounced sub-millisecond signature poll; survivors keep their capture objects.
+- The compositor window follows the glasses when the layout rearranges.
 
-## Phase 4 - real multi-monitor workspace
+## Phase 5 - optimization and fallback paths — partial
 
-Deliverables:
+Done:
 
-- `VirtualDisplayBackend` abstraction.
-- VirtualDrivers VDD detection/integration.
-- One to three AMD-pinned virtual monitors.
-- Topology persistence/reassertion and crash cleanup.
-- Multi-panel curved-wall layout.
+- Cross-GPU transfer measured; cross-vendor zero-copy proven impossible, CPU path measured and in production.
+- Idle behavior: no recomposition when nothing changes; static desktop plus still head costs near zero.
 
-Exit criteria:
+Pending:
 
-- Windows sees real virtual monitors.
-- Apps can be dragged onto them normally.
-- Exiting GlassDesk does not strand the user in a broken topology.
-
-## Phase 5 - optimization and fallback paths
-
-Deliverables:
-
-- Cross-GPU transfer measurement.
 - WGC fallback/per-window capture evaluation.
-- Optional independent-flip/tearing tuning.
-- Power/thermal benchmark.
-- Dirty rect end-to-end optimization.
+- Independent-flip/tearing tuning.
+- Power/thermal benchmark on battery.
+- Dirty-rect end-to-end optimization (capture currently copies full frames).
 
-Exit criteria:
+## Phase 6 - product polish — partial
 
-- Measured performance budget met or documented exceptions understood.
+Done:
 
-## Phase 6 - product polish
+- Tray application: status icon (dimmed waiting / lit connected), recenter, live virtual monitor count, autostart toggle, driver install/repair, quit.
+- Tray on its own UI thread: menus never freeze rendering.
+- Settings persistence, single-instance enforcement, WINDOWS subsystem with `--console` dev mode and live-readable log file.
+- Plug-and-play lifecycle: the shell parks when the glasses are absent and activates on plug-in; unplugging migrates virtual-monitor windows back to visible displays.
+- Portable distribution model: no installer, exe plus embedded-config driver payload.
 
-Deliverables:
+Pending:
 
-- Settings UI and tray controls.
+- Settings dialog with visual topology view.
 - Layout presets.
 - Edge-blur readability presets.
-- Installer/update flow.
-- Recovery instructions and first-run hardware checks.
+- First-run hardware checks and recovery instructions.
 - Signed release packaging.
 
 ## Explicit non-goals for the first release

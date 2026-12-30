@@ -156,3 +156,29 @@ References:
 **Implication:** The riskiest protocol and GPU-topology assumptions are no longer theoretical. The next risk is presentation behavior: direct-flip/independent-flip, waitable swapchain pacing, and cross-adapter sharing.
 
 **Confidence:** High for this machine and firmware; medium for other Air 2 Pro units.
+
+## D11. Cursor as scene sprite, never in the capture texture
+
+**Decision:** The mouse cursor is drawn as a scene-level sprite. Shape extraction (with inversion-layer decode) stays in the duplication because that decode is intricate and shapes change rarely; the position is sampled fresh with GetCursorPos every render frame and mapped onto the owning panel in desktop UV space.
+
+**Evidence:** Measured behavior of the original design: compositing the cursor into the captured texture cost a full-frame GPU copy plus compositing draws per mouse move per output, and positions were quantized to duplication frame delivery - the user-visible lag and skipping in the glasses. Mouse movement is the most frequent visual change in normal productivity use, making this the worst possible place to spend bandwidth.
+
+**Consequences:** Movement costs essentially nothing and updates at the full 120 Hz render rate; pointer-only duplication frames no longer count as captures; the scanout-space rotation dance disappeared because panel geometry is desktop-oriented. The idle-skip must treat cursor movement as a visual change or the sprite freezes on a static desktop.
+
+**Confidence:** High, validated in use.
+
+## D12. Tray on a dedicated UI thread
+
+**Decision:** The tray icon, its hidden window, and all menus live on a dedicated UI thread with a real GetMessage loop. Commands travel to the render loop as atomic flags; status changes travel back as posted messages.
+
+**Evidence:** Measured: TrackPopupMenu is modal and hijacks its calling thread. Shown synchronously from the render loop it froze capture, rendering, and presentation for the menu's lifetime - the glasses went still exactly when the user opened the menu. After the move, sustained 120 fps rendering was measured with the menu open.
+
+**Confidence:** High, validated in use.
+
+## D13. Windows window placement versus display topology
+
+**Decision:** The compositor revalidates the glasses output on every topology change: a moved rectangle repositions the window, resized or vanished glasses reactivate cleanly. All activation resources are RAII-owned.
+
+**Evidence:** Two measured failure modes. Windows pins windows to coordinates rather than outputs, so rearranging displays in Settings strands the fullscreen compositor window at stale coordinates over physical monitors - and pure rearrangement does not even fire WM_DISPLAYCHANGE. And a fullscreen topmost window keeps displaying its last presented frame for as long as it exists, so leaking it across activations stacked frozen zombie copies over whatever occupied the stale coordinates.
+
+**Confidence:** High, validated in use.

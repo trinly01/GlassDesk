@@ -81,3 +81,27 @@ Interpretation:
 - Axis conversion, bias correctness, drift, and fusion behavior still require controlled rotation and stationary tests.
 
 Calibration content is not committed because it is unit-specific and may contain hardware-identifying information.
+
+## 2026-12-30 - virtual display driver, capture paths, and lifecycle
+
+Machine: ONEXPLAYER X1 Pro, Windows 11 build 26300.
+
+### Virtual display driver
+
+- Driver generations mattered: the device stayed bound to the stale Cherry-generation package because driver ranking treats generations as different products. Removal plus programmatic root-device creation (pnputil cannot create root-enumerated devices; the project ships a small devcon equivalent) bound the device to the signed 26.12.3 driver.
+- With the GlassDesk `vdd_settings.xml` (count 3, GPU pinned to the AMD 890M, 1080p up to 120 Hz) the driver spawns exactly three monitors.
+- **Key validation:** the virtual outputs enumerate as outputs of the AMD adapter itself, so duplication frames land in the compositor device memory domain - the zero-copy capture path the architecture hoped for.
+- Detaching an output clears the monitor device's ACTIVE flag but the device stays present; presence, not ACTIVE, is the correct plugged-in signal for re-attachment.
+
+### Capture paths
+
+- Same-adapter outputs (laptop, virtuals): duplication copies within the compositor device; zero-copy in practice.
+- NVIDIA eGPU monitor: duplication works on a dedicated NVIDIA-side device; cross-vendor shared textures fail (E_INVALIDARG) as measured in Phase 1; the CPU readback-plus-reupload path measures ~1.2 ms per 1080p frame and was pixel-validated end to end.
+- D3D11 forbids DYNAMIC usage combined with render-target binding; a texture descriptor leak across usage domains silently killed cross-device frames until separated. Lesson: never reuse descriptors across usage domains.
+
+### Windowing and lifecycle
+
+- Windows pins windows to coordinates, not outputs: rearranging displays leaves application windows behind at stale coordinates, and pure rearrangement does not fire WM_DISPLAYCHANGE. A topology signature poller (positions, sizes, rotations; sub-millisecond win32 reads) detects every change kind uniformly.
+- A fullscreen topmost window keeps showing its last presented frame for as long as it exists; activation teardown must destroy it or frozen zombies accumulate over physical monitors.
+- TrackPopupMenu is modal on its calling thread; shown from the render thread it froze the glasses for the menu's lifetime. The tray owns menus on its own UI thread; 120 fps rendering was measured uninterrupted with the menu open.
+- Unplugging the glasses unwinds the activation; GlassDesk-owned virtuals detach and Windows migrates their windows back to visible displays, so the user is never stranded with invisible windows.

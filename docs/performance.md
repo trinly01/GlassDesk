@@ -29,17 +29,24 @@ The target is smooth productivity, not benchmark-only throughput. The Air 2 Pro 
 
 ## Measurement plan
 
-### Measured so far (60 Hz mode, single center panel, AMD 890M)
+### Measured so far (120 Hz mode, five-output wall, AMD 890M + RTX 5060 Ti)
 
 | Metric | Measured | Method |
 |---|---:|---|
-| Pose latch-to-display latency | ~4.7 ms | `DXGI_FRAME_STATISTICS`, per-frame latch association |
-| Sustained frame rate, all CPU cores busy | 60 fps, ~6 ms latency | render thread at `THREAD_PRIORITY_HIGHEST` |
-| Idle CPU (still head, static desktop) | ~2% of one core | recomposition skipped entirely |
-| Active CPU | ~6% of one core | |
+| Pose latch-to-display latency | 4.6-7 ms | in-app pacer statistics, live session |
+| Sustained frame rate during active use | 120 fps solid | in-app counters, head worn, desktop active |
+| Wall composition | 5 captured outputs: laptop, NVIDIA primary, 3 AMD-pinned virtuals | live topology |
+| NVIDIA-to-AMD cross-device transfer | ~1.2 ms per 1080p frame | CPU memcpy path, measured by probe |
+| Cross-vendor shared textures | do not work (E_INVALIDARG) | measured in the Phase 1 experiment |
+| Idle behavior | recomposition skipped entirely; capture arrivals stop on static desktop | in-app idle counters |
+| Parked shell (no glasses) | ~0.1 CPU-seconds total over minutes | process accounting |
+| Rendering with tray menu open | 120 fps uninterrupted | modal menu lives on the tray thread |
 | IMU report rate | ~1000 Hz, zero timestamp gaps | in-app counters |
 | Stationary yaw drift after bias settling | ~0.15 deg/min | offline replay of IMU recordings |
-| Working set | ~42 MB | |
+
+Earlier single-panel 60 Hz measurements are superseded; the numbers above are the current production configuration.
+
+Known measurement caveat: unattended fps readings fluctuate (2-70 fps) because the idle-skip engages exactly as designed when the head is still and the desktop is static. Judging performance requires the glasses to be worn.
 
 ### Presentation
 
