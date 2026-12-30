@@ -494,7 +494,7 @@ private:
 
 void run(const Options& options) {
     const DxgiTopology topology = enumerateDxgiTopology();
-    const auto output = findOutput(topology, [&](const auto&, const DxgiOutputInfo& candidate) {
+    auto output = findOutput(topology, [&](const auto&, const DxgiOutputInfo& candidate) {
         return options.outputName.empty() ? candidate.suspectedXrealAir
                                           : candidate.deviceName == options.outputName;
     });
@@ -531,6 +531,15 @@ void run(const Options& options) {
     }
     const HWND hwnd = createBorderlessWindow(
         output->desktopLeft, output->desktopTop, static_cast<int>(width), static_cast<int>(height));
+    // The window must die with its activation: it is fullscreen, popup and
+    // topmost, and its last presented frame stays visible as long as the
+    // window exists. Leaking it across an unplug/replug cycle stacked frozen
+    // zombie copies of the compositor output over whatever monitor happened
+    // to occupy the stale coordinates - physical ones included.
+    struct WindowDestroyer {
+        HWND hwnd;
+        ~WindowDestroyer() { DestroyWindow(hwnd); }
+    } windowDestroyer{hwnd};
     registerHotkeys();
 
     D3D11PresentTarget target;
@@ -890,6 +899,29 @@ void run(const Options& options) {
         }
 
         if (g_topologyChanged.exchange(false)) {
+            // Windows pins windows to coordinates, not outputs: when the
+            // desktop layout is rearranged the compositor window stays at
+            // its stale coordinates, which may now belong to a physical
+            // monitor. Rearrangement also does not fire WM_DISPLAYCHANGE, so
+            // without this revalidation the window silently ends up covering
+            // the wrong screen. Gone or resized glasses mean a full
+            // reactivation; moved means the window simply follows.
+            DEVMODEW glassesMode{};
+            glassesMode.dmSize = sizeof(glassesMode);
+            if (!EnumDisplaySettingsW(output->deviceName.c_str(), ENUM_CURRENT_SETTINGS, &glassesMode) ||
+                static_cast<uint32_t>(glassesMode.dmPelsWidth) != width ||
+                static_cast<uint32_t>(glassesMode.dmPelsHeight) != height) {
+                throw GlassesDisconnected{};
+            }
+            if (glassesMode.dmPosition.x != output->desktopLeft ||
+                glassesMode.dmPosition.y != output->desktopTop) {
+                std::printf("glasses moved in the desktop layout; following\n");
+                SetWindowPos(hwnd, HWND_TOPMOST,
+                    glassesMode.dmPosition.x, glassesMode.dmPosition.y,
+                    0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                output->desktopLeft = glassesMode.dmPosition.x;
+                output->desktopTop = glassesMode.dmPosition.y;
+            }
             std::printf("display configuration changed; re-arranging the wall\n");
             relayoutWorkspace();
         }
