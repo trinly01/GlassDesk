@@ -43,10 +43,8 @@ std::atomic_bool g_topologyChanged = false;
 std::atomic_bool g_recenterRequested = false;
 // Tray interaction state. Plain values: the tray callback, the menu
 // commands and the render loop all run on the same thread.
-bool g_showTrayMenu = false;
 // The tray object and the live virtual count belong to the shell loop,
 // not one compositor activation: they survive plug/unplug cycles.
-glassdesk::TrayIcon g_tray;
 uint32_t g_virtualCount = 0;
 int g_pendingVirtualCount = -1;
 std::wstring g_exePath;
@@ -195,37 +193,6 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_DISPLAYCHANGE:
         g_displayChanged = true;
         return 0;
-    case kTrayMessage:
-        if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
-            // The menu is shown from the render loop, where the current
-            // virtual count and autostart state live.
-            g_showTrayMenu = true;
-        }
-        return 0;
-    case WM_COMMAND:
-        switch (LOWORD(wParam)) {
-        case kCmdRecenter:
-            g_recenterRequested = true;
-            return 0;
-        case kCmdQuit:
-            g_quit = true;
-            return 0;
-        case kCmdStartWithWindows:
-            setStartWithWindows(!startWithWindowsEnabled(), g_exePath);
-            return 0;
-        case kCmdInstallDriver:
-            launchDriverInstaller();
-            return 0;
-        default:
-            if (LOWORD(wParam) >= kCmdVirtualCountBase &&
-                LOWORD(wParam) <= kCmdVirtualCountBase + 3) {
-                g_pendingVirtualCount =
-                    static_cast<int>(LOWORD(wParam)) - static_cast<int>(kCmdVirtualCountBase);
-                return 0;
-            }
-            break;
-        }
-        return DefWindowProcW(hwnd, message, wParam, lParam);
     default:
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
@@ -426,16 +393,6 @@ inline bool glassesPresent(const std::wstring& outputName) {
 // Never-shown window owning the tray icon. Independent of the compositor
 // window, which is created and destroyed per activation, so the indicator
 // persists across plug/unplug cycles.
-inline HWND createMessageWindow() {
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = windowProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"GlassDeskShell";
-    RegisterClassW(&wc);
-    return CreateWindowExW(0, wc.lpszClassName, L"GlassDeskShell", WS_OVERLAPPED,
-        0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
-}
-
 // Runs the bundled driver installer elevated. The script performs the full
 // remove-stale-and-reinstall flow, so this doubles as clean install and
 // repair. After the driver reshapes the topology the watcher rebuilds the
@@ -461,6 +418,126 @@ void launchDriverInstaller() {
         return;
     }
     std::cerr << "install-vdd.ps1 not found next to the executable\n";
+}
+
+// ---- Tray thread ----
+// TrackPopupMenu is modal: it hijacks its calling thread's message loop for
+// as long as the menu is open. Showing it from the render thread froze
+// capture, rendering and presentation, so the glasses went still exactly
+// when the user opened the menu to look at it. The tray therefore lives on
+// a dedicated UI thread with a real GetMessage loop, where modal blocking
+// is harmless. Commands travel back through the same atomics as before.
+inline constexpr UINT kTrayStatusMessage = WM_APP + 2;
+
+std::atomic<HWND> g_trayHwnd = nullptr;
+// Written by the shell loop, applied by the tray thread; creation-time
+// application closes the race where a status post lands before the window
+// exists. 0 = waiting for glasses, 1 = connected.
+std::atomic<int> g_trayWantedStatus = 0;
+
+struct TrayThreadState {
+    glassdesk::TrayIcon tray;
+    HICON iconConnected = nullptr;
+    HICON iconWaiting = nullptr;
+};
+
+void applyTrayStatus(TrayThreadState& state) {
+    if (g_trayWantedStatus.load() == 1) {
+        state.tray.setStatus(state.iconConnected, L"GlassDesk - glasses connected");
+    } else {
+        state.tray.setStatus(state.iconWaiting, L"GlassDesk - waiting for glasses");
+    }
+}
+
+LRESULT CALLBACK trayWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* state =
+        reinterpret_cast<TrayThreadState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (message) {
+    case kTrayMessage:
+        if ((LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) && state) {
+            // Modal blocking is fine here: this thread exists to be blocked.
+            state->tray.showMenu(
+                static_cast<uint32_t>(g_virtualCount), startWithWindowsEnabled());
+        }
+        return 0;
+    case kTrayStatusMessage:
+        if (state) {
+            applyTrayStatus(*state);
+        }
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case kCmdRecenter:
+            g_recenterRequested = true;
+            return 0;
+        case kCmdQuit:
+            g_quit = true;
+            return 0;
+        case kCmdStartWithWindows:
+            setStartWithWindows(!startWithWindowsEnabled(), g_exePath);
+            return 0;
+        case kCmdInstallDriver:
+            launchDriverInstaller();
+            return 0;
+        default:
+            if (LOWORD(wParam) >= kCmdVirtualCountBase &&
+                LOWORD(wParam) <= kCmdVirtualCountBase + 3) {
+                g_pendingVirtualCount =
+                    static_cast<int>(LOWORD(wParam)) - static_cast<int>(kCmdVirtualCountBase);
+                return 0;
+            }
+            break;
+        }
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+}
+
+void trayThreadMain() {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = trayWindowProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"GlassDeskTrayWindow";
+    RegisterClassW(&wc);
+    const HWND hwnd = CreateWindowExW(
+        0, wc.lpszClassName, L"GlassDeskTray", WS_OVERLAPPED,
+        0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+    if (hwnd == nullptr) {
+        return;
+    }
+    TrayThreadState state{};
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    state.iconConnected = static_cast<HICON>(LoadImageW(
+        instance, MAKEINTRESOURCEW(101), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
+    state.iconWaiting = static_cast<HICON>(LoadImageW(
+        instance, MAKEINTRESOURCEW(102), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
+    state.tray.create(hwnd, state.iconWaiting, L"GlassDesk - waiting for glasses");
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
+    g_trayHwnd = hwnd;
+    // Close the creation race: any status posted before the window existed
+    // is superseded by simply applying the wanted status now.
+    applyTrayStatus(state);
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0)) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    g_trayHwnd = nullptr;
+}
+
+// Posts a status change to the tray thread; safe before the window exists.
+void postTrayStatus(bool connected) {
+    g_trayWantedStatus = connected ? 1 : 0;
+    if (const HWND hwnd = g_trayHwnd.load()) {
+        PostMessageW(hwnd, kTrayStatusMessage, 0, 0);
+    }
 }
 
 // Detaches every GlassDesk-owned virtual display when the run ends, however
@@ -935,12 +1012,8 @@ void run(const Options& options) {
             relayoutWorkspace();
         }
 
-        // Tray requests, all cheap flag handoffs. The menu itself is built
-        // here because the command state lives in this scope.
-        if (g_showTrayMenu) {
-            g_showTrayMenu = false;
-            g_tray.showMenu(g_virtualCount, startWithWindowsEnabled());
-        }
+        // Tray commands arrive as cheap flag handoffs; the menu itself is
+        // the tray thread's business and never blocks this loop.
         if (g_pendingVirtualCount >= 0) {
             const uint32_t targetCount = static_cast<uint32_t>(g_pendingVirtualCount);
             g_pendingVirtualCount = -1;
@@ -1212,16 +1285,25 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
     }
     SetConsoleCtrlHandler(consoleControlHandler, TRUE);
 
-    // The shell: a persistent tray indicator plus the activation loop. The
-    // tray lives on its own never-shown window, so it survives the
-    // compositor being created and torn down across plug/unplug cycles.
-    const HWND shellWindow = createMessageWindow();
-    HINSTANCE instance = GetModuleHandleW(nullptr);
-    HICON iconConnected = static_cast<HICON>(LoadImageW(
-        instance, MAKEINTRESOURCEW(101), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
-    HICON iconWaiting = static_cast<HICON>(LoadImageW(
-        instance, MAKEINTRESOURCEW(102), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE));
-    g_tray.create(shellWindow, iconWaiting, L"GlassDesk - waiting for glasses");
+    // The tray lives on its own UI thread, where the modal menu can block
+    // without freezing capture or rendering. The shell loop only posts it
+    // status changes and never touches a menu.
+    std::thread trayThread(trayThreadMain);
+    // Every exit path - clean quit, rapid-failure bailout, exception - must
+    // retire the tray thread or the process hangs with a joinable thread
+    // destroyed. If a menu happens to be open the close lands when it
+    // dismisses; that is the worst case and it is benign.
+    struct TrayThreadJoiner {
+        std::thread& thread;
+        ~TrayThreadJoiner() {
+            if (const HWND hwnd = g_trayHwnd.load()) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } trayJoiner{trayThread};
     g_virtualCount = options.virtualCount;
     bool trayShowsConnected = false;
 
@@ -1236,19 +1318,11 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
         if (!glassesPresent(options.outputName)) {
             if (trayShowsConnected) {
                 trayShowsConnected = false;
-                g_tray.setStatus(iconWaiting, L"GlassDesk - waiting for glasses");
+                postTrayStatus(false);
             }
-            // Parked: keep the tray fully alive for a fraction of the cost
-            // of the render loop. Count changes persist and apply at the
-            // next activation; recenter is meaningless without a wall.
-            MSG parked{};
-            while (PeekMessageW(&parked, nullptr, 0, 0, PM_REMOVE)) {
-                DispatchMessageW(&parked);
-            }
-            if (g_showTrayMenu) {
-                g_showTrayMenu = false;
-                g_tray.showMenu(g_virtualCount, startWithWindowsEnabled());
-            }
+            // Parked: near-zero cost. Count changes persist and apply at the
+            // next activation; recenter is meaningless without a wall. The
+            // tray thread handles menus entirely on its own.
             if (g_pendingVirtualCount >= 0) {
                 const uint32_t targetCount = static_cast<uint32_t>(g_pendingVirtualCount);
                 g_pendingVirtualCount = -1;
@@ -1264,7 +1338,7 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
 
         if (!trayShowsConnected) {
             trayShowsConnected = true;
-            g_tray.setStatus(iconConnected, L"GlassDesk - glasses connected");
+            postTrayStatus(true);
         }
         const double activatedAt = static_cast<double>(GetTickCount64()) / 1000.0;
         try {
