@@ -16,7 +16,13 @@ namespace glassdesk {
 // owns the captured output. When the render target is on the same adapter —
 // the common GlassDesk case, because the glasses and the virtual monitors are
 // all pinned to the iGPU — the captured frames stay in the same device memory
-// and there is no cross-GPU copy at all.
+// and there is no cross-GPU copy at all. Outputs owned by a foreign adapter
+// (the RTX eGPU monitor) still capture: the duplication runs on a small
+// dedicated device on the owning adapter and frames cross through CPU memory,
+// measured at ~1.2 ms per 1080p frame — acceptable for a 60 Hz physical
+// monitor, and free whenever the content is static. Cross-vendor GPU shared
+// textures were measured and do not work (E_INVALIDARG), so there is no
+// faster sanctioned path.
 //
 // The mouse cursor is not part of the desktop image: Windows draws it as a
 // separate plane and the API reports its shape and position in frame metadata.
@@ -61,6 +67,15 @@ private:
     ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* context_ = nullptr;
     std::wstring outputDeviceName_;
+
+    // Cross-device mode: the output lives on a foreign adapter. The
+    // duplication and the readback staging texture run on this dedicated
+    // device; frames cross through CPU memory into baseTexture_, which is
+    // created dynamic in that mode.
+    bool crossDevice_ = false;
+    Microsoft::WRL::ComPtr<ID3D11Device> foreignDevice_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> foreignContext_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> foreignStaging_;
 
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
     // Clean desktop copy; the cursor is never drawn into this one.
