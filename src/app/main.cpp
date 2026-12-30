@@ -269,11 +269,15 @@ uint32_t refreshRateIfUnchanged(const DxgiOutputInfo& output, uint32_t width, ui
     return unchanged ? mode.dmDisplayFrequency : 0;
 }
 
-enum Hotkey { kRecenter = 1, kQuit, kRecord };
+enum Hotkey { kRecenter = 1, kQuit, kRecord, kZoomIn, kZoomOut };
 
 void registerHotkeys() {
     const struct { Hotkey id; UINT key; } hotkeys[] = {
-        {kRecenter, 'R'}, {kQuit, 'Q'}, {kRecord, VK_F9}};
+        {kRecenter, 'R'}, {kQuit, 'Q'}, {kRecord, VK_F9},
+        // Both the row key and the numpad key for each direction: which one
+        // a handheld or keyboard actually has varies.
+        {kZoomIn, VK_OEM_PLUS}, {kZoomIn, VK_ADD},
+        {kZoomOut, VK_OEM_MINUS}, {kZoomOut, VK_SUBTRACT}};
     for (const auto& hotkey : hotkeys) {
         if (!RegisterHotKey(
                 nullptr, hotkey.id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, hotkey.key)) {
@@ -434,6 +438,14 @@ std::atomic<HWND> g_trayHwnd = nullptr;
 // application closes the race where a status post lands before the window
 // exists. 0 = waiting for glasses, 1 = connected.
 std::atomic<int> g_trayWantedStatus = 0;
+// Wall distance in centimeters: the render loop owns the value, the tray
+// reads it for menu radio states and writes requests back through
+// g_pendingWallDistanceCm (-1 = no request).
+std::atomic<int> g_wallDistanceCm = 220;
+std::atomic<int> g_pendingWallDistanceCm = -1;
+// First-run driver guidance: the shell sets it when the driver is missing
+// and the prompt was never shown; the tray thread displays it once.
+std::atomic<bool> g_driverPromptWanted = false;
 
 struct TrayThreadState {
     glassdesk::TrayIcon tray;
@@ -457,7 +469,8 @@ LRESULT CALLBACK trayWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         if ((LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) && state) {
             // Modal blocking is fine here: this thread exists to be blocked.
             state->tray.showMenu(
-                static_cast<uint32_t>(g_virtualCount), startWithWindowsEnabled());
+                static_cast<uint32_t>(g_virtualCount), startWithWindowsEnabled(),
+                static_cast<float>(g_wallDistanceCm.load()) / 100.0f);
         }
         return 0;
     case kTrayStatusMessage:
@@ -484,6 +497,13 @@ LRESULT CALLBACK trayWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
                 LOWORD(wParam) <= kCmdVirtualCountBase + 3) {
                 g_pendingVirtualCount =
                     static_cast<int>(LOWORD(wParam)) - static_cast<int>(kCmdVirtualCountBase);
+                return 0;
+            }
+            if (LOWORD(wParam) >= kCmdWallDistanceBase &&
+                LOWORD(wParam) <= kCmdWallDistanceBase + 2) {
+                static constexpr int kPresetCm[] = {160, 220, 320};
+                g_pendingWallDistanceCm =
+                    kPresetCm[LOWORD(wParam) - kCmdWallDistanceBase];
                 return 0;
             }
             break;
@@ -524,6 +544,11 @@ void trayThreadMain() {
     // Close the creation race: any status posted before the window existed
     // is superseded by simply applying the wanted status now.
     applyTrayStatus(state);
+    if (g_driverPromptWanted.exchange(false)) {
+        state.tray.showNotification(L"GlassDesk setup",
+            L"Virtual monitors need the display driver: right-click this icon and "
+            L"choose Install / repair virtual display driver.");
+    }
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0)) {
         TranslateMessage(&message);
@@ -750,6 +775,15 @@ void run(const Options& options) {
     // pure rearrangement costs nothing but the arrangement math. Resolution
     // and rotation changes need no capture work at all - the mode change
     // invalidates the duplication and the access-lost recovery recreates it.
+    // Wall zoom: the eye-to-wall distance is the comfort control. Smaller
+    // means bigger panels; the angular layout keeps adjacency coherent at
+    // any distance. Persisted, adjustable live from hotkeys or the tray.
+    float wallDistanceMeters = loadSettings().wallDistanceMeters;
+    if (wallDistanceMeters < 1.4f || wallDistanceMeters > 4.5f) {
+        wallDistanceMeters = 2.2f;
+    }
+    g_wallDistanceCm = static_cast<int>(wallDistanceMeters * 100.0f + 0.5f);
+
     std::vector<CaptureSource> sources;
     std::vector<SpatialPanel> panelStorage;
     std::vector<size_t> panelBySource;
@@ -836,7 +870,9 @@ void run(const Options& options) {
                 sources[i].desktopCenterY, sources[i].pixelWidth, sources[i].pixelHeight,
                 sources[i].isPrimary ? " PRIMARY" : "");
         }
-        panelStorage = arrangeTopologyWall(topoInputs);
+        WallLayoutParams wallParams;
+        wallParams.distanceMeters = wallDistanceMeters;
+        panelStorage = arrangeTopologyWall(topoInputs, wallParams);
         // arrangeTopologyWall returns one panel per source in source order.
         panelBySource.assign(panelCount, 0);
         for (size_t i = 0; i < panelCount; ++i) {
@@ -957,6 +993,21 @@ void run(const Options& options) {
     LONG lastCursorY = 0;
     bool lastCursorShowing = false;
     uint64_t lastCursorGen = 0;
+    bool zoomInRequested = false;
+    bool zoomOutRequested = false;
+
+    // Pickup auto-recenter. The first frame of an activation adopts the gaze
+    // blindly, which is wrong whenever the glasses were plugged in resting
+    // on a desk: the wall anchors to the desk pose and the user must know
+    // the recenter hotkey to fix it. Deep stillness is the reliable "set
+    // down" signal - a worn head cannot hold under 0.008 rad/s for twenty
+    // seconds, while a resting glasses reads ~0.001-0.007 - and the pickup
+    // sequence that follows ends with the user settled and looking forward:
+    // exactly the right moment to adopt the gaze. False triggers are nearly
+    // free because recentering an already-centered wall corrects almost
+    // nothing, while a missed pickup leaves the wall anchored to furniture.
+    int pickupState = 0;  // 0 idle, 1 deeply still, 2 settling after pickup motion
+    double pickupStateSince = 0.0;
 
     while (!g_quit) {
         LARGE_INTEGER now{};
@@ -970,6 +1021,8 @@ void run(const Options& options) {
                 case kRecenter: recenter = true; break;
                 case kQuit: g_quit = true; break;
                 case kRecord: recorder.toggle(); break;
+                case kZoomIn: zoomInRequested = true; break;
+                case kZoomOut: zoomOutRequested = true; break;
                 }
             }
             DispatchMessageW(&message);
@@ -1012,8 +1065,31 @@ void run(const Options& options) {
             relayoutWorkspace();
         }
 
+        // Zoom changes only re-run the arrangement math: capture objects,
+        // textures and panels all survive, so zooming is free of flicker.
+        const auto applyWallDistance = [&](float meters) {
+            wallDistanceMeters = std::clamp(meters, 1.4f, 4.5f);
+            g_wallDistanceCm = static_cast<int>(wallDistanceMeters * 100.0f + 0.5f);
+            AppSettings settings = loadSettings();
+            settings.wallDistanceMeters = wallDistanceMeters;
+            saveSettings(settings);
+            relayoutWorkspace();
+        };
+        // Multiplicative steps feel uniform; twelve percent per keypress.
+        if (zoomInRequested || zoomOutRequested) {
+            const float factor = zoomInRequested ? 1.0f / 1.12f : 1.12f;
+            const float zoomTarget = wallDistanceMeters * factor;
+            zoomInRequested = false;
+            zoomOutRequested = false;
+            applyWallDistance(zoomTarget);
+        }
         // Tray commands arrive as cheap flag handoffs; the menu itself is
         // the tray thread's business and never blocks this loop.
+        if (g_pendingWallDistanceCm >= 0) {
+            const float meters = static_cast<float>(g_pendingWallDistanceCm) / 100.0f;
+            g_pendingWallDistanceCm = -1;
+            applyWallDistance(meters);
+        }
         if (g_pendingVirtualCount >= 0) {
             const uint32_t targetCount = static_cast<uint32_t>(g_pendingVirtualCount);
             g_pendingVirtualCount = -1;
@@ -1130,6 +1206,35 @@ void run(const Options& options) {
         // 0.02 rad/s is about 1.1 deg/s: above the measured noise floor of the
         // gyro magnitude at rest (about 0.01) and far below even careful head
         // motion, which is several degrees per second.
+        if (haveSample) {
+            switch (pickupState) {
+            case 0:
+                if (motionEma < 0.008f) {
+                    pickupState = 1;
+                    pickupStateSince = seconds;
+                }
+                break;
+            case 1:
+                if (motionEma >= 0.008f && seconds - pickupStateSince <= 20.0) {
+                    // Rose too soon: micro-adjustment, not a pickup.
+                    pickupState = 0;
+                } else if (motionEma > 0.05f && seconds - pickupStateSince > 20.0) {
+                    pickupState = 2;
+                    pickupStateSince = seconds;
+                }
+                break;
+            case 2:
+                if (motionEma > 0.05f) {
+                    // Still moving: keep waiting for the settle.
+                    pickupStateSince = seconds;
+                } else if (seconds - pickupStateSince > 1.2) {
+                    std::printf("pickup detected; adopting the current view\n");
+                    recenter = true;
+                    pickupState = 0;
+                }
+                break;
+            }
+        }
         if (motionEma > 0.02f || chordSq(roughCamera, lastCamera) > 6e-7f) {
             lastActiveSeconds = seconds;
         }
@@ -1288,6 +1393,18 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
     // The tray lives on its own UI thread, where the modal menu can block
     // without freezing capture or rendering. The shell loop only posts it
     // status changes and never touches a menu.
+    // First-run guidance: if the driver is missing and the prompt was never
+    // shown, ask the tray to point at the one setup step that cannot be
+    // discovered by accident. Shown once per install, never nagging again.
+    {
+        AppSettings settings = loadSettings();
+        if (!settings.driverPromptShown &&
+            VirtualDisplayBackend::enumerateOutputs().empty()) {
+            settings.driverPromptShown = true;
+            saveSettings(settings);
+            g_driverPromptWanted = true;
+        }
+    }
     std::thread trayThread(trayThreadMain);
     // Every exit path - clean quit, rapid-failure bailout, exception - must
     // retire the tray thread or the process hangs with a joinable thread

@@ -23,11 +23,14 @@ One-time setup per machine: right-click the tray icon → **Install / repair vir
 
 Tray menu:
 
-- **Recenter view** (also Ctrl+Alt+R) — re-anchor the wall to where you are looking.
+- **Recenter view** (also Ctrl+Alt+R) — re-anchor the wall to where you are looking. Rarely needed: activation adopts your gaze automatically, and picking the glasses up after they rest for a while recenters on the settle.
 - **Virtual monitors 0–3** — live attach/detach; persisted across restarts.
+- **Wall size** — near/default/far presets for panel scale; fine-grained zoom is Ctrl+Alt+Plus/Minus with instant feedback.
 - **Start with Windows** — per-user autostart toggle.
 - **Install / repair virtual display driver...** — elevated reinstall flow.
 - **Quit** (also Ctrl+Alt+Q).
+
+Topology arrangement, resolution, orientation and primary selection are edited in Windows Settings — the wall mirrors them live, deliberately.
 
 The tray icon is the status indicator: dimmed while waiting for the glasses, full color when the workspace is live. Diagnostics: `%LOCALAPPDATA%\GlassDesk\glassdesk.log` is readable while running; `--console` attaches logs to the parent terminal instead.
 

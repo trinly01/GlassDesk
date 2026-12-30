@@ -6,6 +6,7 @@
 // the window procedure forwards right-clicks to showMenu(), and menu command
 // identifiers below travel as ordinary WM_COMMAND messages.
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -20,6 +21,7 @@ inline constexpr uint32_t kCmdQuit = 1002;
 inline constexpr uint32_t kCmdVirtualCountBase = 1010; // +count (0..3)
 inline constexpr uint32_t kCmdStartWithWindows = 1020;
 inline constexpr uint32_t kCmdInstallDriver = 1030;
+inline constexpr uint32_t kCmdWallDistanceBase = 1040; // +0 near, +1 default, +2 far
 
 // Private window message for tray mouse events.
 inline constexpr UINT kTrayMessage = WM_APP + 1;
@@ -94,6 +96,22 @@ public:
         Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 
+    // Balloon/toast notification. Used sparingly: first-run guidance only.
+    void showNotification(const std::wstring& title, const std::wstring& text) {
+        if (!added_) {
+            return;
+        }
+        NOTIFYICONDATAW data{};
+        data.cbSize = sizeof(data);
+        data.hWnd = hwnd_;
+        data.uID = 1;
+        data.uFlags = NIF_INFO;
+        wcsncpy_s(data.szInfoTitle, title.c_str(), _TRUNCATE);
+        wcsncpy_s(data.szInfo, text.c_str(), _TRUNCATE);
+        data.dwInfoFlags = NIIF_INFO;
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+
     ~TrayIcon() {
         remove();
     }
@@ -101,7 +119,7 @@ public:
     // Builds and shows the context menu at the cursor. Must be called in
     // response to the tray right-click event on the window's thread.
     // virtualCount: checked radio entry. startWithWindows: checked toggle.
-    void showMenu(uint32_t virtualCount, bool startWithWindows) {
+    void showMenu(uint32_t virtualCount, bool startWithWindows, float wallDistanceMeters) {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"GlassDesk");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -118,6 +136,21 @@ public:
                 kCmdVirtualCountBase + count, label);
         }
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(virtualMenu), L"Virtual monitors");
+        HMENU wallMenu = CreatePopupMenu();
+        const struct {
+            float meters;
+            const wchar_t* label;
+        } distances[] = {
+            {1.6f, L"Near (larger panels)"},
+            {2.2f, L"Default"},
+            {3.2f, L"Far (smaller panels)"},
+        };
+        for (uint32_t i = 0; i < 3; ++i) {
+            const bool current = std::fabs(wallDistanceMeters - distances[i].meters) < 0.05f;
+            AppendMenuW(wallMenu, MF_STRING | (current ? MF_CHECKED : 0),
+                kCmdWallDistanceBase + i, distances[i].label);
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(wallMenu), L"Wall size");
         AppendMenuW(menu, MF_STRING | (startWithWindows ? MF_CHECKED : 0),
             kCmdStartWithWindows, L"Start with Windows");
         AppendMenuW(menu, MF_STRING, kCmdInstallDriver,

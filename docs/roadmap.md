@@ -62,10 +62,15 @@ Done:
 - Plug-and-play lifecycle: the shell parks when the glasses are absent and activates on plug-in; unplugging migrates virtual-monitor windows back to visible displays.
 - Portable distribution model: no installer, exe plus embedded-config driver payload.
 
+Done (continued):
+
+- First-run guidance: a one-shot tray notification points at the driver install when it is missing.
+- Auto-recenter: activation adopts the current gaze, and picking the glasses up after a rest recenters on the settle - the manual hotkey is a refinement, not a requirement.
+- Wall comfort zoom: Ctrl+Alt+Plus/Minus hotkeys and tray presets, persisted. A settings dialog was deliberately rejected: Windows Settings owns topology natively, the tray owns operations, and spatial comfort tuning needs live feedback, not a dialog.
+
 Pending:
 
-- Settings dialog with visual topology view.
-- Layout presets.
+- Layout presets beyond wall distance (focus mode: center-only large).
 - Edge-blur readability presets.
 - First-run hardware checks and recovery instructions.
 - Signed release packaging.

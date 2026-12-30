@@ -16,6 +16,11 @@ namespace glassdesk {
 struct AppSettings {
     // How many virtual displays GlassDesk manages in workspace mode.
     uint32_t virtualCount = 3;
+    // Eye-to-wall distance in meters: the zoom control. Smaller means bigger
+    // panels; the angular layout keeps the wall coherent at any distance.
+    float wallDistanceMeters = 2.2f;
+    // One-shot: the driver-install guidance notification has been shown.
+    bool driverPromptShown = false;
 };
 
 inline std::wstring settingsDirectory() {
@@ -48,6 +53,10 @@ inline AppSettings loadSettings() {
         const std::string value = line.substr(eq + 1);
         if (key == "virtualCount") {
             settings.virtualCount = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+        } else if (key == "wallDistance") {
+            settings.wallDistanceMeters = static_cast<float>(std::atof(value.c_str()));
+        } else if (key == "driverPromptShown") {
+            settings.driverPromptShown = value == "1";
         }
     }
     return settings;
@@ -56,6 +65,8 @@ inline AppSettings loadSettings() {
 inline void saveSettings(const AppSettings& settings) {
     std::ofstream file(settingsPath(), std::ios::trunc);
     file << "virtualCount=" << settings.virtualCount << "\n";
+    file << "wallDistance=" << settings.wallDistanceMeters << "\n";
+    file << "driverPromptShown=" << (settings.driverPromptShown ? 1 : 0) << "\n";
 }
 
 // Start-with-Windows: presence of the Run key entry is the setting.
