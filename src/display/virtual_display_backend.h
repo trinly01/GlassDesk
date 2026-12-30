@@ -45,6 +45,15 @@ public:
     // back onto remaining displays by itself.
     static bool detach(const std::wstring& deviceName);
 
+    // Batched variants: each staged change only writes the registry entry;
+    // applyChanges() commits them all in a single desktop re-layout.
+    // Attaching N monitors unbatched costs N full reconfigurations, each
+    // stalling every display for hundreds of milliseconds.
+    static bool stageAttach(const std::wstring& deviceName, uint32_t width, uint32_t height,
+        uint32_t refreshHz, int32_t x, int32_t y);
+    static bool stageDetach(const std::wstring& deviceName);
+    static bool applyChanges();
+
     // Position helper: first free desktop column to the right of every
     // attached display, so attaching can never overlap existing content.
     static int32_t freeDesktopX();

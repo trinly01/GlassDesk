@@ -16,13 +16,9 @@ bool isVirtualAdapterString(const wchar_t* deviceString) {
     return wcsstr(deviceString, L"Virtual Display") != nullptr;
 }
 
-LONG stageAndApply(const std::wstring& deviceName, DEVMODEW& mode) {
-    LONG result = ChangeDisplaySettingsExW(
+LONG stageMode(const std::wstring& deviceName, DEVMODEW& mode) {
+    return ChangeDisplaySettingsExW(
         deviceName.c_str(), &mode, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-    if (result != DISP_CHANGE_SUCCESSFUL) {
-        return result;
-    }
-    return ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
 }
 
 } // namespace
@@ -70,7 +66,7 @@ bool VirtualDisplayBackend::driverAvailable() {
     });
 }
 
-bool VirtualDisplayBackend::attach(const std::wstring& deviceName, uint32_t width,
+bool VirtualDisplayBackend::stageAttach(const std::wstring& deviceName, uint32_t width,
     uint32_t height, uint32_t refreshHz, int32_t x, int32_t y) {
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
@@ -83,15 +79,29 @@ bool VirtualDisplayBackend::attach(const std::wstring& deviceName, uint32_t widt
     if (refreshHz != 0) {
         mode.dmFields |= DM_DISPLAYFREQUENCY;
     }
-    return stageAndApply(deviceName, mode) == DISP_CHANGE_SUCCESSFUL;
+    return stageMode(deviceName, mode) == DISP_CHANGE_SUCCESSFUL;
 }
 
-bool VirtualDisplayBackend::detach(const std::wstring& deviceName) {
+bool VirtualDisplayBackend::stageDetach(const std::wstring& deviceName) {
     // Zeroed size/position fields remove the output from the desktop.
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
-    return stageAndApply(deviceName, mode) == DISP_CHANGE_SUCCESSFUL;
+    return stageMode(deviceName, mode) == DISP_CHANGE_SUCCESSFUL;
+}
+
+bool VirtualDisplayBackend::applyChanges() {
+    return ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr) ==
+        DISP_CHANGE_SUCCESSFUL;
+}
+
+bool VirtualDisplayBackend::attach(const std::wstring& deviceName, uint32_t width,
+    uint32_t height, uint32_t refreshHz, int32_t x, int32_t y) {
+    return stageAttach(deviceName, width, height, refreshHz, x, y) && applyChanges();
+}
+
+bool VirtualDisplayBackend::detach(const std::wstring& deviceName) {
+    return stageDetach(deviceName) && applyChanges();
 }
 
 int32_t VirtualDisplayBackend::freeDesktopX() {
@@ -143,9 +153,16 @@ void VirtualDisplayBackend::unmarkOwned(const std::wstring& deviceName) {
     std::vector<std::wstring> lines;
     std::wstring line;
     while (std::getline(in, line)) {
-        if (line.size() < 4 || line.find(deviceName) == std::wstring::npos) {
-            lines.push_back(line);
+        // Compare the parsed device field, not a substring: "\\.\DISPLAY1"
+        // is a prefix of "\\.\DISPLAY10", so a substring match would erase
+        // the wrong owner's marker and orphan the surviving display.
+        std::wistringstream stream(line);
+        uint32_t pid = 0;
+        std::wstring name;
+        if ((stream >> pid >> name) && name == deviceName) {
+            continue;
         }
+        lines.push_back(line);
     }
     in.close();
     std::wofstream out(markerPath(), std::ios::trunc);

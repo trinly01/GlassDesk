@@ -682,6 +682,16 @@ public:
         VirtualDisplayBackend::unmarkOwned(name);
         attached_.erase(it);
     }
+    // Drops tracking and the ownership marker without touching the
+    // display: used when the detach was already staged and committed by a
+    // batched applyChanges().
+    void forget(const std::wstring& name) {
+        const auto it = std::find(attached_.begin(), attached_.end(), name);
+        if (it != attached_.end()) {
+            attached_.erase(it);
+        }
+        VirtualDisplayBackend::unmarkOwned(name);
+    }
 
 private:
     std::vector<std::wstring> attached_;
@@ -775,12 +785,25 @@ void run(const Options& options) {
         if (targetCount == 0 && virtualNames.empty()) {
             return;
         }
-        // Release owned extras first, highest device numbers first.
+        // Every change is staged first and committed by one applyChanges():
+        // each unbatched apply forces a full desktop re-layout lasting
+        // hundreds of milliseconds, so attaching three monitors used to
+        // stall the compositor three times over. Staged devices still
+        // report their old state to enumeration, so the pending lists
+        // stand in for what the apply will produce.
+        std::vector<std::wstring> pendingDetach;
+        std::vector<std::wstring> pendingAttach;
+        const auto isPending = [](const std::vector<std::wstring>& list,
+                                  const std::wstring& name) {
+            return std::ranges::find(list, name) != list.end();
+        };
+
+        // Release extras first, highest device numbers first.
         for (;;) {
             const auto outputs = VirtualDisplayBackend::enumerateOutputs();
             std::vector<VirtualOutputInfo> attached;
             for (const VirtualOutputInfo& info : outputs) {
-                if (info.attachedToDesktop) {
+                if (info.attachedToDesktop && !isPending(pendingDetach, info.deviceName)) {
                     attached.push_back(info);
                 }
             }
@@ -797,20 +820,21 @@ void run(const Options& options) {
                     [](const VirtualOutputInfo&) { return true; });
             }
             const std::wstring name = victim->deviceName;
-            std::wcout << L"releasing virtual display " << name << L"\n";
-            if (virtualGuard.owns(name)) {
-                virtualGuard.release(name);
-            } else {
-                VirtualDisplayBackend::detach(name);
+            if (!VirtualDisplayBackend::stageDetach(name)) {
+                std::wcerr << L"failed to stage detach of " << name << L"\n";
+                break;
             }
+            std::wcout << L"releasing virtual display " << name << L"\n";
+            pendingDetach.push_back(name);
         }
+
         // Attach or adopt until the target is met.
         int32_t x = VirtualDisplayBackend::freeDesktopX();
         for (;;) {
             const auto outputs = VirtualDisplayBackend::enumerateOutputs();
-            size_t attachedCount = 0;
+            size_t attachedCount = pendingAttach.size();
             for (const VirtualOutputInfo& info : outputs) {
-                if (info.attachedToDesktop) {
+                if (info.attachedToDesktop && !isPending(pendingDetach, info.deviceName)) {
                     ++attachedCount;
                 }
             }
@@ -818,21 +842,43 @@ void run(const Options& options) {
                 break;
             }
             const auto candidate = std::find_if(outputs.begin(), outputs.end(),
-                [](const VirtualOutputInfo& info) {
-                    return info.monitorConnected && !info.attachedToDesktop;
+                [&](const VirtualOutputInfo& info) {
+                    return info.monitorConnected && !info.attachedToDesktop &&
+                        !isPending(pendingAttach, info.deviceName) &&
+                        !isPending(pendingDetach, info.deviceName);
                 });
             if (candidate == outputs.end()) {
                 break;
             }
-            if (!VirtualDisplayBackend::attach(candidate->deviceName, 1920, 1080, 120, x, 0)) {
+            // 120 Hz first, 60 Hz fallback: a driver that rejects the mode
+            // fails the stage outright, and silently under-delivering the
+            // count is worse than a slower panel.
+            const bool staged =
+                VirtualDisplayBackend::stageAttach(candidate->deviceName, 1920, 1080, 120, x, 0) ||
+                VirtualDisplayBackend::stageAttach(candidate->deviceName, 1920, 1080, 60, x, 0);
+            if (!staged) {
                 std::wcerr << L"failed to attach " << candidate->deviceName << L"\n";
                 break;
             }
-            VirtualDisplayBackend::markOwned(candidate->deviceName);
-            virtualGuard.add(candidate->deviceName);
             std::wcout << L"attached virtual display " << candidate->deviceName << L"\n";
+            pendingAttach.push_back(candidate->deviceName);
             x += 1920;
         }
+
+        if (!pendingDetach.empty() || !pendingAttach.empty()) {
+            if (VirtualDisplayBackend::applyChanges()) {
+                for (const std::wstring& name : pendingDetach) {
+                    virtualGuard.forget(name);
+                }
+                for (const std::wstring& name : pendingAttach) {
+                    VirtualDisplayBackend::markOwned(name);
+                    virtualGuard.add(name);
+                }
+            } else {
+                std::cerr << "virtual display reconfiguration failed to apply\n";
+            }
+        }
+
         // Refresh the name list from reality.
         virtualNames.clear();
         for (const VirtualOutputInfo& info : VirtualDisplayBackend::enumerateOutputs()) {
@@ -842,12 +888,27 @@ void run(const Options& options) {
         }
     };
 
-    if (g_virtualCount > 0) {
-        for (const std::wstring& orphan : VirtualDisplayBackend::orphanedOutputs()) {
+    // Orphaned markers are reclaimed regardless of the configured count:
+    // zombies from a crashed run must not survive just because this run
+    // wants zero virtuals. Detaches are staged and applied once - orphans
+    // arrive in bursts after a crash, and each unbatched apply is a full
+    // desktop re-layout.
+    {
+        const auto orphans = VirtualDisplayBackend::orphanedOutputs();
+        bool stagedAny = false;
+        for (const std::wstring& orphan : orphans) {
             std::wcerr << L"releasing orphaned virtual display " << orphan << L"\n";
-            VirtualDisplayBackend::detach(orphan);
+            stagedAny |= VirtualDisplayBackend::stageDetach(orphan);
+        }
+        if (stagedAny) {
+            VirtualDisplayBackend::applyChanges();
+        }
+        for (const std::wstring& orphan : orphans) {
             VirtualDisplayBackend::unmarkOwned(orphan);
         }
+    }
+
+    if (g_virtualCount > 0) {
         const auto initialOutputs = VirtualDisplayBackend::enumerateOutputs();
         const bool anyConnected = std::ranges::any_of(initialOutputs,
             [](const VirtualOutputInfo& info) { return info.monitorConnected; });
