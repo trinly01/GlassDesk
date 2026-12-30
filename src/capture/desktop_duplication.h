@@ -143,6 +143,7 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t quarterTurns_ = 0;
+    DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
     bool needsImage_ = true;
     uint64_t retryAtMs_ = 0;
     uint64_t framesCaptured_ = 0;
@@ -156,6 +157,10 @@ private:
     // when the driver reports more rectangles than before.
     std::vector<RECT> dirtyRects_;
     std::vector<DXGI_OUTDUPL_MOVE_RECT> moveRects_;
+    // Merged dirty+move coverage for the current frame's partial copy;
+    // persists across calls so the render path never allocates per frame.
+    std::vector<RECT> mergedRects_;
+    size_t mergedCount_ = 0;
 };
 
 } // namespace glassdesk

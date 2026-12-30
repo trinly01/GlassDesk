@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <immintrin.h>
 #include <d3dcompiler.h>
 
 using Microsoft::WRL::ComPtr;
@@ -34,9 +35,11 @@ bool debugDumpEnabled() {
 // duplication getters. Both reject a null buffer, so the scratch vector is
 // pre-sized and grown only when DXGI_ERROR_MORE_DATA reports the required
 // byte count. Must be called between AcquireNextFrame and ReleaseFrame.
-// Returns the number of rectangles written, or 0 on failure.
+// Returns the number of rectangles written, or -1 on failure - a failed
+// query must never be mistaken for "no changes", which would silently
+// discard real desktop updates.
 template <typename RectT>
-UINT fetchFrameRects(
+int fetchFrameRects(
     IDXGIOutputDuplication* duplication,
     HRESULT (IDXGIOutputDuplication::*query)(UINT, RectT*, UINT*),
     std::vector<RectT>& rects) {
@@ -52,9 +55,41 @@ UINT fetchFrameRects(
             static_cast<UINT>(rects.size() * sizeof(RectT)), rects.data(), &sizeOrCount);
     }
     if (FAILED(hr)) {
-        return 0;
+        return -1;
     }
-    return sizeOrCount / sizeof(RectT);
+    return static_cast<int>(sizeOrCount / sizeof(RectT));
+}
+
+// Streaming loads for write-combining memory: mapped USAGE_STAGING surfaces
+// are uncached on most drivers, where ordinary loads run several times
+// slower than MOVNTDQA. Alignment is not guaranteed for vector storage or
+// driver pitches, so unaligned rows fall back to memcpy; aligned bulk runs
+// use the streaming path. SSE4.1 is universal on every CPU this targets.
+void copyStagingRows(uint8_t* dst, size_t dstPitch,
+    const uint8_t* src, size_t srcPitch,
+    uint32_t width, uint32_t height) {
+    const size_t rowBytes = static_cast<size_t>(width) * 4;
+    const bool aligned =
+        (reinterpret_cast<uintptr_t>(dst) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(src) & 15) == 0 &&
+        (dstPitch & 15) == 0 && (srcPitch & 15) == 0;
+    for (uint32_t row = 0; row < height; ++row) {
+        uint8_t* d = dst + static_cast<size_t>(row) * dstPitch;
+        const uint8_t* s = src + static_cast<size_t>(row) * srcPitch;
+        if (aligned) {
+            size_t off = 0;
+            for (; off + 16 <= rowBytes; off += 16) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d + off),
+                    _mm_stream_load_si128(reinterpret_cast<const __m128i*>(s + off)));
+            }
+            for (; off < rowBytes; ++off) {
+                d[off] = s[off];
+            }
+        } else {
+            memcpy(d, s, rowBytes);
+        }
+    }
+    _mm_sfence();
 }
 
 // Clamps a driver rectangle into the frame bounds. Coordinates are expected
@@ -69,6 +104,39 @@ RECT sanitizeRect(const RECT& r, uint32_t width, uint32_t height) {
     clamped.right = std::clamp<LONG>(r.right, clamped.left, static_cast<LONG>(width));
     clamped.bottom = std::clamp<LONG>(r.bottom, clamped.top, static_cast<LONG>(height));
     return clamped;
+}
+
+// Merges overlapping or touching rectangles. DXGI dirty lists arrive
+// fragmented per tile/window; collapsing them first is what makes the
+// per-rect upload path affordable. Sorting by top then left and sweeping
+// produces valid (possibly non-maximal) unions - coverage is preserved
+// because a merge only ever combines intersecting regions. Operates on a
+// caller-owned buffer so the render path never heap-allocates.
+void mergeRects(RECT* rects, size_t& count) {
+    if (count < 2) {
+        return;
+    }
+    std::sort(rects, rects + count, [](const RECT& a, const RECT& b) {
+        return a.top != b.top ? a.top < b.top : a.left < b.left;
+    });
+    size_t out = 0;
+    for (size_t i = 1; i < count; ++i) {
+        RECT& cur = rects[out];
+        const RECT& next = rects[i];
+        // Merge when the regions intersect or touch on both axes; the
+        // expanded union stays within frame bounds because inputs were
+        // already sanitized.
+        if (next.left <= cur.right && next.top <= cur.bottom &&
+            next.right >= cur.left && next.bottom >= cur.top) {
+            cur.left = std::min(cur.left, next.left);
+            cur.top = std::min(cur.top, next.top);
+            cur.right = std::max(cur.right, next.right);
+            cur.bottom = std::max(cur.bottom, next.bottom);
+        } else {
+            rects[++out] = next;
+        }
+    }
+    count = out + 1;
 }
 
 // Locates the named output across every adapter, not just the presentation
@@ -140,6 +208,10 @@ OutputLookup findOutput(ID3D11Device* presentationDevice, const std::wstring& de
 // worker ever uses these.
 struct CrossCaptureWorker {
     std::wstring outputDeviceName;
+    // Needed to re-run the adapter lookup when the foreign device dies
+    // (TDR, eGPU unplug): the owning adapter must be re-enumerated fresh
+    // rather than trusting the stale COM object.
+    ID3D11Device* presentationDevice = nullptr;
     ComPtr<IDXGIAdapter1> owningAdapter;
     ComPtr<ID3D11Device> foreignDevice;
     ComPtr<ID3D11DeviceContext> foreignContext;
@@ -167,6 +239,12 @@ struct CrossCaptureWorker {
     };
     FrameSlot ring[kRingSlots];
     std::atomic<uint64_t> publishedSequence{0};
+    // Highest sequence the render thread has fully consumed (uploaded and
+    // released). The worker refuses to overwrite a slot still holding
+    // unconsumed data: a stalled consumer would otherwise read pixels
+    // mid-copy. Publishes are consecutive and slots round-robin, so the
+    // sequence a slot about to be written still holds is derivable.
+    std::atomic<uint64_t> consumedAck{0};
 
     // Dirty/move rectangles accumulate across skipped frames. The driver
     // reports each frame's delta since the previous ACQUIRED frame, but the
@@ -192,6 +270,14 @@ struct CrossCaptureWorker {
     std::mutex cursorMutex;
     CursorPacket cursorPacket;
 
+    // Buffers retired by dimension changes. A consumer can still be inside
+    // UpdateSubresource reading a slot's pixels when the worker wraps and
+    // the frame size changes; resizing in place would free memory under
+    // that reader. Retired buffers stay alive here - mode changes are rare,
+    // so the footprint stays trivial - and the oldest are dropped past a
+    // small bound.
+    std::vector<std::vector<uint8_t>> retiredPixels;
+
     std::vector<RECT> dirtyRects;
     std::vector<DXGI_OUTDUPL_MOVE_RECT> moveRects;
     std::vector<uint8_t> shapeScratch;
@@ -213,6 +299,7 @@ void workerMain(CrossCaptureWorker* state) {
     uint64_t retryAtMs = 0;
     uint64_t nextSlot = 0;
     uint64_t publishCounter = 0;
+    int consecutiveFailures = 0;
     bool copiedOnce = false;
     auto lastCopyAt = std::chrono::steady_clock::now() - std::chrono::seconds(1);
 
@@ -256,8 +343,22 @@ void workerMain(CrossCaptureWorker* state) {
             }
             state->duplication.Reset();
             if (FAILED(output1->DuplicateOutput(state->foreignDevice.Get(), &state->duplication))) {
+                // A dead foreign device fails here every retry: count it
+                // toward the same recreation threshold as acquire errors.
+                if (++consecutiveFailures >= 5 && state->presentationDevice != nullptr) {
+                    consecutiveFailures = 0;
+                    state->foreignDevice.Reset();
+                    state->foreignContext.Reset();
+                    state->foreignStaging.Reset();
+                    const OutputLookup lookup =
+                        findOutput(state->presentationDevice, state->outputDeviceName);
+                    if (lookup.output) {
+                        state->owningAdapter = lookup.owningAdapter;
+                    }
+                }
                 continue;
             }
+            consecutiveFailures = 0;
             copiedOnce = false;
             state->pendingCount = 0;
             state->pendingOverflow = false;
@@ -273,8 +374,25 @@ void workerMain(CrossCaptureWorker* state) {
         }
         if (FAILED(hr)) {
             state->duplication.Reset();
+            // Repeated acquire failures mean the foreign device or adapter
+            // itself is gone (TDR, eGPU unplug): recreating only the
+            // duplication would retry a dead device forever. Drop the whole
+            // foreign stack and re-enumerate the adapter after a few tries.
+            if (++consecutiveFailures >= 5 && state->presentationDevice != nullptr) {
+                consecutiveFailures = 0;
+                state->duplication.Reset();
+                state->foreignDevice.Reset();
+                state->foreignContext.Reset();
+                state->foreignStaging.Reset();
+                const OutputLookup lookup =
+                    findOutput(state->presentationDevice, state->outputDeviceName);
+                if (lookup.output) {
+                    state->owningAdapter = lookup.owningAdapter;
+                }
+            }
             continue;
         }
+        consecutiveFailures = 0;
 
         if (frameInfo.PointerShapeBufferSize > 0) {
             state->shapeScratch.resize(frameInfo.PointerShapeBufferSize);
@@ -310,6 +428,13 @@ void workerMain(CrossCaptureWorker* state) {
         }
         D3D11_TEXTURE2D_DESC frameDesc{};
         frameTexture->GetDesc(&frameDesc);
+        // The ring copy assumes 4 bytes per pixel. Desktop duplication is
+        // contractually B8G8R8A8_UNORM, but a driver quirk must degrade to
+        // "no frame" rather than corrupt memory.
+        if (frameDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+            state->duplication->ReleaseFrame();
+            continue;
+        }
 
         DXGI_OUTDUPL_DESC duplDesc{};
         state->duplication->GetDesc(&duplDesc);
@@ -322,13 +447,19 @@ void workerMain(CrossCaptureWorker* state) {
         // every pixel that changed since the last copy. Rotated outputs
         // report rects in an orientation the upload cannot trust, so they
         // degrade to full uploads through the overflow flag.
-        UINT gotDirty = 0;
-        UINT gotMove = 0;
+        int gotDirty = 0;
+        int gotMove = 0;
         if (quarterTurns == 0) {
             gotDirty = fetchFrameRects(state->duplication.Get(),
                 &IDXGIOutputDuplication::GetFrameDirtyRects, state->dirtyRects);
             gotMove = fetchFrameRects(state->duplication.Get(),
                 &IDXGIOutputDuplication::GetFrameMoveRects, state->moveRects);
+            // A failed query is not "no changes": degrade to full uploads
+            // rather than risk discarding real deltas.
+            if (gotDirty < 0 || gotMove < 0) {
+                state->pendingOverflow = true;
+                gotDirty = gotMove = 0;
+            }
         } else {
             state->pendingOverflow = true;
         }
@@ -343,10 +474,10 @@ void workerMain(CrossCaptureWorker* state) {
                 state->pendingOverflow = true;
             }
         };
-        for (UINT i = 0; i < gotDirty; ++i) {
+        for (int i = 0; i < gotDirty; ++i) {
             accumulateRect(state->dirtyRects[i]);
         }
-        for (UINT i = 0; i < gotMove; ++i) {
+        for (int i = 0; i < gotMove; ++i) {
             accumulateRect(state->moveRects[i].DestinationRect);
         }
 
@@ -359,6 +490,19 @@ void workerMain(CrossCaptureWorker* state) {
             std::chrono::duration<double, std::milli>(now - lastCopyAt).count();
         const bool capAllows = sinceCopyMs >= kForeignCapIntervalMs;
         if (nothingNew || !capAllows) {
+            state->duplication->ReleaseFrame();
+            continue;
+        }
+
+        // Slot retention: publishing sequence S writes the slot that last
+        // held S - kRingSlots. If the consumer has not finished with that
+        // sequence, overwriting it would tear its read; skip this publish
+        // instead. The pending rects stay accumulated, so coverage carries
+        // into the next successful publish.
+        const uint64_t targetSeq = publishCounter + 1;
+        if (targetSeq > CrossCaptureWorker::kRingSlots &&
+            targetSeq - CrossCaptureWorker::kRingSlots >
+                state->consumedAck.load(std::memory_order_acquire)) {
             state->duplication->ReleaseFrame();
             continue;
         }
@@ -406,15 +550,19 @@ void workerMain(CrossCaptureWorker* state) {
         const size_t tightPitch = static_cast<size_t>(frameDesc.Width) * 4;
         const size_t needed = tightPitch * frameDesc.Height;
         if (slot.pixels.size() != needed) {
+            // Retire rather than resize in place: a slow consumer may still
+            // be reading this buffer inside UpdateSubresource.
+            if (!slot.pixels.empty()) {
+                state->retiredPixels.push_back(std::move(slot.pixels));
+                if (state->retiredPixels.size() > 8) {
+                    state->retiredPixels.erase(state->retiredPixels.begin());
+                }
+            }
             slot.pixels.resize(needed);
         }
-        const uint32_t rowBytes = frameDesc.Width * 4;
-        for (uint32_t row = 0; row < frameDesc.Height; ++row) {
-            memcpy(slot.pixels.data() + static_cast<size_t>(row) * tightPitch,
-                static_cast<const uint8_t*>(source.pData) +
-                    static_cast<size_t>(row) * source.RowPitch,
-                rowBytes);
-        }
+        copyStagingRows(slot.pixels.data(), tightPitch,
+            static_cast<const uint8_t*>(source.pData), source.RowPitch,
+            frameDesc.Width, frameDesc.Height);
         state->foreignContext->Unmap(state->foreignStaging.Get(), 0);
 
         slot.width = frameDesc.Width;
@@ -489,6 +637,7 @@ void DesktopDuplication::initialize(
     // on the render thread again after this point.
     worker_ = std::make_shared<CrossCaptureWorker>();
     worker_->outputDeviceName = outputDeviceName;
+    worker_->presentationDevice = device;
     worker_->owningAdapter = lookup.owningAdapter;
     D3D_FEATURE_LEVEL level;
     if (FAILED(D3D11CreateDevice(lookup.owningAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
@@ -503,7 +652,15 @@ void DesktopDuplication::initialize(
         worker_.reset();
         throw std::runtime_error("failed to create desktop duplication for the output");
     }
-    worker_->thread = std::thread(workerMain, worker_.get());
+    try {
+        worker_->thread = std::thread(workerMain, worker_.get());
+    } catch (...) {
+        worker_.reset();
+        throw;
+    }
+    // The worker feeds a 60 fps pipeline; a notch above normal keeps its
+    // copy deadline safe under CPU contention with the render thread.
+    SetThreadPriority(worker_->thread.native_handle(), THREAD_PRIORITY_ABOVE_NORMAL);
 }
 
 bool DesktopDuplication::createDuplication() {
@@ -603,34 +760,77 @@ void DesktopDuplication::consumePublishedFrame() {
         }
     }
     if (packetGeneration != 0) {
-        if (decodePointerShape(packetBytes.data(),
-                static_cast<uint32_t>(packetBytes.size()), packetInfo)) {
-            consumedCursorGeneration_ = packetGeneration;
-        }
+        // Consume the generation even on decode failure: a malformed shape
+        // would otherwise be re-fetched and re-decoded on every frame.
+        decodePointerShape(packetBytes.data(),
+            static_cast<uint32_t>(packetBytes.size()), packetInfo);
+        consumedCursorGeneration_ = packetGeneration;
     }
 
     const uint64_t seq = worker_->publishedSequence.load(std::memory_order_acquire);
     if (seq == consumedSequence_ || seq == 0) {
         return;
     }
-    const CrossCaptureWorker::FrameSlot& slot =
-        worker_->ring[(seq - 1) % CrossCaptureWorker::kRingSlots];
-    if (slot.pixels.empty() || slot.width == 0 || slot.height == 0) {
+    using Slot = CrossCaptureWorker::FrameSlot;
+    const Slot* newest = &worker_->ring[(seq - 1) % CrossCaptureWorker::kRingSlots];
+    if (newest->pixels.empty() || newest->width == 0 || newest->height == 0) {
+        // Defensive: an unpublishable slot must not wedge consumption.
+        consumedSequence_ = seq;
+        worker_->consumedAck.store(seq, std::memory_order_release);
         return;
     }
 
-    // Rotation is static per mode: adopt the slot's, since the worker reads
-    // it fresh from the duplication descriptor on every frame.
-    quarterTurns_ = slot.quarterTurns;
+    // Coverage comes from EVERY slot published since the last consumption,
+    // not just the newest: each slot's rect list only spans the delta since
+    // the previous publish, and a render hitch can skip publishes entirely.
+    // Slots older than the ring depth are gone, which degrades to a full
+    // upload - correct, just less cheap. The merge buffer is stack-fixed:
+    // at most three live slots of 64 rects each, and no per-frame heap
+    // allocation on the render thread.
+    RECT mergedRects[CrossCaptureWorker::kRingSlots * CrossCaptureWorker::kMaxPublishedRects];
+    size_t mergedCount = 0;
+    bool anyOverflow = newest->rectsOverflow;
+    bool dimsMismatch = false;
+    // The ring only retains the newest kRingSlots publishes; anything older
+    // was overwritten before it could be merged.
+    const uint64_t ringFloor = seq > CrossCaptureWorker::kRingSlots - 1
+        ? seq - (CrossCaptureWorker::kRingSlots - 1)
+        : 1;
+    const uint64_t oldest = std::max(consumedSequence_ + 1, ringFloor);
+    if (oldest > consumedSequence_ + 1) {
+        // Some coverage was overwritten before it could be merged.
+        anyOverflow = true;
+    }
+    for (uint64_t s = oldest; s <= seq; ++s) {
+        const Slot& slot = worker_->ring[(s - 1) % CrossCaptureWorker::kRingSlots];
+        if (slot.width != newest->width || slot.height != newest->height ||
+            slot.format != newest->format) {
+            // Rect coordinates from a different mode are meaningless.
+            dimsMismatch = true;
+            break;
+        }
+        anyOverflow = anyOverflow || slot.rectsOverflow;
+        for (UINT i = 0; i < slot.rectCount &&
+            mergedCount < CrossCaptureWorker::kRingSlots *
+                CrossCaptureWorker::kMaxPublishedRects; ++i) {
+            mergedRects[mergedCount++] = slot.rects[i];
+        }
+    }
+    mergeRects(mergedRects, mergedCount);
+
+    // Rotation is static per mode: adopt the newest slot's, since the
+    // worker reads it fresh from the duplication descriptor.
+    quarterTurns_ = newest->quarterTurns;
 
     bool textureRecreated = false;
-    if (!baseTexture_ || width_ != slot.width || height_ != slot.height) {
+    if (!baseTexture_ || width_ != newest->width || height_ != newest->height ||
+        format_ != newest->format) {
         D3D11_TEXTURE2D_DESC copyDesc{};
-        copyDesc.Width = slot.width;
-        copyDesc.Height = slot.height;
+        copyDesc.Width = newest->width;
+        copyDesc.Height = newest->height;
         copyDesc.MipLevels = 1;
         copyDesc.ArraySize = 1;
-        copyDesc.Format = slot.format;
+        copyDesc.Format = newest->format;
         copyDesc.SampleDesc.Count = 1;
         copyDesc.Usage = D3D11_USAGE_DEFAULT;
         copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -643,39 +843,66 @@ void DesktopDuplication::consumePublishedFrame() {
             baseSrv_.Reset();
             return;
         }
-        width_ = slot.width;
-        height_ = slot.height;
+        width_ = newest->width;
+        height_ = newest->height;
+        format_ = newest->format;
         textureRecreated = true;
     }
 
-    const uint32_t srcPitch = slot.width * 4;
-    // Partial uploads carry the same coverage invariant as the GPU-side
-    // partial copies: every changed pixel must be inside a reported rect.
-    // Anything uncertain - a fresh or resized texture, a rotated output,
-    // an overflowing rect list, or dirty area beyond half the frame -
-    // degrades to a full upload, and periodic full uploads bound the risk
-    // of a silently dropped rect corrupting the persistent texture.
+    const uint32_t srcPitch = newest->width * 4;
+    const int64_t framePixels =
+        static_cast<int64_t>(newest->width) * newest->height;
     int64_t changedArea = 0;
-    for (UINT i = 0; i < slot.rectCount; ++i) {
-        const RECT& r = slot.rects[i];
+    RECT unionBox{static_cast<LONG>(newest->width),
+        static_cast<LONG>(newest->height), 0, 0};
+    for (size_t i = 0; i < mergedCount; ++i) {
+        const RECT& r = mergedRects[i];
         changedArea += static_cast<int64_t>(r.right - r.left) * (r.bottom - r.top);
+        unionBox.left = std::min<LONG>(unionBox.left, r.left);
+        unionBox.top = std::min<LONG>(unionBox.top, r.top);
+        unionBox.right = std::max<LONG>(unionBox.right, r.right);
+        unionBox.bottom = std::max<LONG>(unionBox.bottom, r.bottom);
     }
-    const bool fullUpload = textureRecreated || slot.rectsOverflow ||
-        slot.rectCount == 0 || partialSinceFull_ >= 240 ||
-        changedArea * 2 > static_cast<int64_t>(slot.width) * slot.height;
+    const int64_t unionArea = mergedCount == 0 ? 0
+        : static_cast<int64_t>(unionBox.right - unionBox.left) *
+            (unionBox.bottom - unionBox.top);
+
+    // Three-tier upload decision. Per-rect boxes cost one driver call each
+    // (~15-40 us), so they only pay below a small count; a tight cluster of
+    // many rects is cheaper as one union box; everything else is a full
+    // upload. Periodic full uploads bound the risk of a silently dropped
+    // rect corrupting the persistent texture.
+    bool fullUpload = textureRecreated || anyOverflow || dimsMismatch ||
+        mergedCount == 0 || mergedCount > 64 ||
+        partialSinceFull_ >= 240 ||
+        changedArea * 2 > framePixels;
+    bool unionUpload = false;
+    if (!fullUpload && mergedCount > 8) {
+        unionUpload = unionArea * 2 <= framePixels;
+        fullUpload = !unionUpload;
+    }
 
     if (fullUpload) {
         context_->UpdateSubresource(
-            baseTexture_.Get(), 0, nullptr, slot.pixels.data(), srcPitch, 0);
+            baseTexture_.Get(), 0, nullptr, newest->pixels.data(), srcPitch, 0);
         ++fullCopies_;
         partialSinceFull_ = 0;
+    } else if (unionUpload) {
+        const uint8_t* src = newest->pixels.data() +
+            (static_cast<size_t>(unionBox.top) * newest->width + unionBox.left) * 4;
+        const D3D11_BOX box{static_cast<UINT>(unionBox.left),
+            static_cast<UINT>(unionBox.top), 0,
+            static_cast<UINT>(unionBox.right), static_cast<UINT>(unionBox.bottom), 1};
+        context_->UpdateSubresource(baseTexture_.Get(), 0, &box, src, srcPitch, 0);
+        ++partialCopies_;
+        ++partialSinceFull_;
     } else {
-        for (UINT i = 0; i < slot.rectCount; ++i) {
-            const RECT& r = slot.rects[i];
+        for (size_t i = 0; i < mergedCount; ++i) {
+            const RECT& r = mergedRects[i];
             // The source pitch is the full frame stride, so the box rows
             // read correctly out of the contiguous ring image.
-            const uint8_t* src =
-                slot.pixels.data() + (static_cast<size_t>(r.top) * slot.width + r.left) * 4;
+            const uint8_t* src = newest->pixels.data() +
+                (static_cast<size_t>(r.top) * newest->width + r.left) * 4;
             const D3D11_BOX box{static_cast<UINT>(r.left), static_cast<UINT>(r.top), 0,
                 static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), 1};
             context_->UpdateSubresource(baseTexture_.Get(), 0, &box, src, srcPitch, 0);
@@ -684,6 +911,9 @@ void DesktopDuplication::consumePublishedFrame() {
         ++partialSinceFull_;
     }
     consumedSequence_ = seq;
+    // Ack only after the upload completes: the worker may then overwrite
+    // the oldest ring slot without tearing this read.
+    worker_->consumedAck.store(seq, std::memory_order_release);
     ++framesCaptured_;
 }
 
@@ -697,7 +927,8 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
     D3D11_TEXTURE2D_DESC frameDesc{};
     frameTexture->GetDesc(&frameDesc);
     bool textureRecreated = false;
-    if (!baseTexture_ || width_ != frameDesc.Width || height_ != frameDesc.Height) {
+    if (!baseTexture_ || width_ != frameDesc.Width || height_ != frameDesc.Height ||
+        format_ != frameDesc.Format) {
         D3D11_TEXTURE2D_DESC copyDesc{};
         copyDesc.Width = frameDesc.Width;
         copyDesc.Height = frameDesc.Height;
@@ -718,6 +949,7 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
         }
         width_ = frameDesc.Width;
         height_ = frameDesc.Height;
+        format_ = frameDesc.Format;
         textureRecreated = true;
     }
 
@@ -739,10 +971,18 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
         // The queries reject a null buffer outright, so fetch into a
         // pre-sized scratch and grow only on DXGI_ERROR_MORE_DATA, which
         // reports the required byte count through the same out-param.
-        gotDirty = fetchFrameRects(
+        const int dirtyResult = fetchFrameRects(
             duplication_.Get(), &IDXGIOutputDuplication::GetFrameDirtyRects, dirtyRects_);
-        gotMove = fetchFrameRects(
+        const int moveResult = fetchFrameRects(
             duplication_.Get(), &IDXGIOutputDuplication::GetFrameMoveRects, moveRects_);
+        if (dirtyResult < 0 || moveResult < 0) {
+            // A failed query is not "no changes": without trustworthy
+            // coverage a partial copy could drop real deltas, so degrade
+            // to a full copy.
+            fullCopy = true;
+        } else {
+        gotDirty = static_cast<UINT>(dirtyResult);
+        gotMove = static_cast<UINT>(moveResult);
         // Compact both lists in place: clamp every rect into the frame and
         // drop empties, so the area math and both copy paths only ever see
         // valid coordinates.
@@ -772,16 +1012,32 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
             // is already correct, so there is nothing to copy.
             return true;
         }
+        if (rectTotal > 512) {
+            // A rect flood makes the merge itself the cost; go straight
+            // to the full copy.
+            fullCopy = true;
+        } else {
+        // Merge overlapping or touching rects across both lists before
+        // deciding: driver dirty+move coverage frequently overlaps, and
+        // fewer larger copies cost less driver overhead per frame.
+        mergedRects_.clear();
+        mergedRects_.reserve(rectTotal);
         for (UINT i = 0; i < gotDirty; ++i) {
-            const RECT& r = dirtyRects_[i];
-            changedArea += static_cast<int64_t>(r.right - r.left) * (r.bottom - r.top);
+            mergedRects_.push_back(dirtyRects_[i]);
         }
         for (UINT i = 0; i < gotMove; ++i) {
-            const RECT& r = moveRects_[i].DestinationRect;
+            mergedRects_.push_back(moveRects_[i].DestinationRect);
+        }
+        mergedCount_ = mergedRects_.size();
+        mergeRects(mergedRects_.data(), mergedCount_);
+        for (size_t i = 0; i < mergedCount_; ++i) {
+            const RECT& r = mergedRects_[i];
             changedArea += static_cast<int64_t>(r.right - r.left) * (r.bottom - r.top);
         }
-        fullCopy = rectTotal > 256 || partialSinceFull_ >= 240 ||
+        fullCopy = mergedCount_ > 64 || partialSinceFull_ >= 240 ||
             changedArea * 2 > static_cast<int64_t>(frameDesc.Width) * frameDesc.Height;
+        }
+        }
     }
 
     if (fullCopy) {
@@ -790,16 +1046,37 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
         partialSinceFull_ = 0;
         return true;
     }
-    // Same-adapter partial path: one subresource copy per changed rect.
-    for (UINT i = 0; i < gotDirty; ++i) {
-        const RECT& r = dirtyRects_[i];
-        const D3D11_BOX box{static_cast<UINT>(r.left), static_cast<UINT>(r.top), 0,
-            static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), 1};
-        context_->CopySubresourceRegion(
-            baseTexture_.Get(), 0, r.left, r.top, 0, frameTexture.Get(), 0, &box);
+    // Same-adapter partial path. A handful of rects copies individually;
+    // a larger tight cluster collapses to one union-box copy; an unfocused
+    // set stays per-rect because GPU-side subresource copies are far
+    // cheaper per call than the CPU-staged UpdateSubresource path.
+    if (mergedCount_ > 8) {
+        RECT unionBox{static_cast<LONG>(frameDesc.Width),
+            static_cast<LONG>(frameDesc.Height), 0, 0};
+        for (size_t i = 0; i < mergedCount_; ++i) {
+            const RECT& r = mergedRects_[i];
+            unionBox.left = std::min<LONG>(unionBox.left, r.left);
+            unionBox.top = std::min<LONG>(unionBox.top, r.top);
+            unionBox.right = std::max<LONG>(unionBox.right, r.right);
+            unionBox.bottom = std::max<LONG>(unionBox.bottom, r.bottom);
+        }
+        const int64_t unionArea =
+            static_cast<int64_t>(unionBox.right - unionBox.left) *
+            (unionBox.bottom - unionBox.top);
+        if (unionArea * 2 <= static_cast<int64_t>(frameDesc.Width) * frameDesc.Height) {
+            const D3D11_BOX box{static_cast<UINT>(unionBox.left),
+                static_cast<UINT>(unionBox.top), 0,
+                static_cast<UINT>(unionBox.right), static_cast<UINT>(unionBox.bottom), 1};
+            context_->CopySubresourceRegion(
+                baseTexture_.Get(), 0, unionBox.left, unionBox.top, 0,
+                frameTexture.Get(), 0, &box);
+            ++partialCopies_;
+            ++partialSinceFull_;
+            return true;
+        }
     }
-    for (UINT i = 0; i < gotMove; ++i) {
-        const RECT& r = moveRects_[i].DestinationRect;
+    for (size_t i = 0; i < mergedCount_; ++i) {
+        const RECT& r = mergedRects_[i];
         const D3D11_BOX box{static_cast<UINT>(r.left), static_cast<UINT>(r.top), 0,
             static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), 1};
         context_->CopySubresourceRegion(
