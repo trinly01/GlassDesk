@@ -761,9 +761,14 @@ void run(const Options& options) {
     // resolution, rotation, primary reassignment - because they all alter
     // the signature. The polling itself is sub-millisecond win32 registry
     // reads on a background thread: unmeasurable cost, no render-thread work.
-    std::thread topologyWatcher([]() {
+    // Per-activation stop flag: the watcher must die with its activation
+    // (unplugging tears the compositor down) without touching g_quit, which
+    // belongs to the shell. Setting g_quit here killed the whole application
+    // on the first ordinary disconnect.
+    std::atomic_bool watcherStop = false;
+    std::thread topologyWatcher([&watcherStop]() {
         std::string baseline = topologySignature();
-        while (!g_quit) {
+        while (!g_quit && !watcherStop) {
             Sleep(500);
             std::string current = topologySignature();
             if (current == baseline) {
@@ -788,13 +793,14 @@ void run(const Options& options) {
     // path, so the watcher wakes within half a second and exits.
     struct WatcherJoiner {
         std::thread& thread;
+        std::atomic_bool& stop;
         ~WatcherJoiner() {
-            g_quit = true;
+            stop = true;
             if (thread.joinable()) {
                 thread.join();
             }
         }
-    } watcherJoiner{topologyWatcher};
+    } watcherJoiner{topologyWatcher, watcherStop};
 
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
