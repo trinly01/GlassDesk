@@ -17,7 +17,7 @@ Working product, daily-driveable on the target machine (ONEXPLAYER X1 Pro, AMD 8
 
 ## Usage
 
-Run `glassdesk.exe`. There is no installer: the exe is the product, settings live in `%LOCALAPPDATA%\GlassDesk`, and autostart is a per-user registry key toggled from the tray.
+Run `glassdesk.exe`. There is no installer and the exe is fully self-contained: the virtual display driver package is embedded inside it and extracts on demand, the VC++ runtime is statically linked, and settings live in `%LOCALAPPDATA%\GlassDesk`. Copy the single file to any Windows 10/11 machine and it works; autostart is a per-user registry key toggled from the tray.
 
 One-time setup per machine: right-click the tray icon → **Install / repair virtual display driver...** (elevated) — installs the signed VirtualDrivers VDD with the GlassDesk GPU-pinning configuration.
 

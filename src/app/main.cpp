@@ -397,31 +397,88 @@ inline bool glassesPresent(const std::wstring& outputName) {
 // Never-shown window owning the tray icon. Independent of the compositor
 // window, which is created and destroyed per activation, so the indicator
 // persists across plug/unplug cycles.
+// Virtual-display driver payload, embedded as RCDATA resources so the
+// distributed exe is a single file. IDs mirror the generated
+// glassdesk_payload.rc in CMakeLists.txt. The relative paths reproduce the
+// repo layout under the extraction root so install-vdd.ps1's -RepoRoot
+// resolution works unchanged.
+struct DriverPayloadEntry {
+    UINT id;
+    const wchar_t* relativePath;
+};
+constexpr DriverPayloadEntry kDriverPayload[] = {
+    {2001, L"scripts\\install-vdd.ps1"},
+    {2002, L"third_party\\vdd\\vdd_settings.xml"},
+    {2003, L"third_party\\vdd\\driver\\MttVDD.inf"},
+    {2004, L"third_party\\vdd\\driver\\MttVDD.cat"},
+    {2005, L"third_party\\vdd\\driver\\MttVDD.dll"},
+    {2006, L"third_party\\vdd\\driver\\vdd_settings.xml"},
+    {2007, L"build\\glassdesk-vddsetup.exe"},
+};
+
+void createDirectoriesFor(const std::wstring& path) {
+    // Every separator prefix is a parent directory; the final component is
+    // the file itself and must not be created.
+    for (size_t i = 3; i < path.size(); ++i) {
+        if (path[i] == L'\\' || path[i] == L'/') {
+            CreateDirectoryW(path.substr(0, i).c_str(), nullptr);
+        }
+    }
+}
+
+bool writeResourceToFile(UINT id, const std::wstring& destination) {
+    HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
+    if (res == nullptr) {
+        return false;
+    }
+    const DWORD size = SizeofResource(nullptr, res);
+    HGLOBAL loaded = LoadResource(nullptr, res);
+    const void* data = loaded == nullptr ? nullptr : LockResource(loaded);
+    if (data == nullptr || size == 0) {
+        return false;
+    }
+    createDirectoriesFor(destination);
+    HANDLE file = CreateFileW(destination.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, data, size, &written, nullptr) && written == size;
+    CloseHandle(file);
+    return ok != FALSE;
+}
+
+bool extractDriverPayload(const std::wstring& root) {
+    for (const DriverPayloadEntry& entry : kDriverPayload) {
+        if (!writeResourceToFile(entry.id, root + L"\\" + entry.relativePath)) {
+            std::cerr << "driver payload extraction failed for resource " << entry.id << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 // Runs the bundled driver installer elevated. The script performs the full
 // remove-stale-and-reinstall flow, so this doubles as clean install and
-// repair. After the driver reshapes the topology the watcher rebuilds the
-// wall, and the forced reconcile converges the virtual count.
+// repair. The payload is re-extracted on every request so the installer
+// always matches the running exe, never a stale copy from an old install.
+// After the driver reshapes the topology the watcher rebuilds the wall, and
+// the forced reconcile converges the virtual count.
 void launchDriverInstaller() {
-    const size_t slash = g_exePath.find_last_of(L"\\");
-    const std::wstring exeDir = slash == std::wstring::npos ? L"." : g_exePath.substr(0, slash);
-    const std::wstring candidates[] = {
-        exeDir + L"\\scripts\\install-vdd.ps1",
-        exeDir + L"\\..\\scripts\\install-vdd.ps1",
-    };
-    for (const std::wstring& candidate : candidates) {
-        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            continue;
-        }
-        const std::wstring arguments =
-            L"-ExecutionPolicy Bypass -File \"" + candidate + L"\"";
-        const HINSTANCE result = ShellExecuteW(nullptr, L"runas", L"powershell.exe",
-            arguments.c_str(), nullptr, SW_SHOWNORMAL);
-        if (reinterpret_cast<INT_PTR>(result) <= 32) {
-            std::cerr << "driver installer launch failed\n";
-        }
+    const std::wstring pkgRoot = settingsDirectory() + L"\\driver-pkg";
+    if (!extractDriverPayload(pkgRoot)) {
+        std::cerr << "driver payload could not be extracted\n";
         return;
     }
-    std::cerr << "install-vdd.ps1 not found next to the executable\n";
+    const std::wstring script = pkgRoot + L"\\scripts\\install-vdd.ps1";
+    const std::wstring arguments =
+        L"-ExecutionPolicy Bypass -File \"" + script + L"\" -RepoRoot \"" + pkgRoot + L"\"";
+    const HINSTANCE result = ShellExecuteW(nullptr, L"runas", L"powershell.exe",
+        arguments.c_str(), nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(result) <= 32) {
+        std::cerr << "driver installer launch failed\n";
+    }
 }
 
 // ---- Tray thread ----
