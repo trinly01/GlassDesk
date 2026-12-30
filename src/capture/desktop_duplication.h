@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <windows.h>
 #include <dxgi1_6.h>
 #include <d3d11.h>
@@ -16,6 +17,12 @@ namespace glassdesk {
 // the common GlassDesk case, because the glasses and the virtual monitors are
 // all pinned to the iGPU — the captured frames stay in the same device memory
 // and there is no cross-GPU copy at all.
+//
+// The mouse cursor is not part of the desktop image: Windows draws it as a
+// separate plane and the API reports its shape and position in frame metadata.
+// It is composited into the persistent texture here so the wearer can actually
+// use the mouse; a blinking cursor or a moving pointer is also a real visual
+// change and therefore counts as a captured frame.
 class DesktopDuplication {
 public:
     // outputDeviceName: Win32 device name such as L"\\\\.\\DISPLAY1".
@@ -31,7 +38,7 @@ public:
     void updateFrame();
 
     // Null until the first image arrives.
-    ID3D11ShaderResourceView* texture() const { return textureSrv_.Get(); }
+    ID3D11ShaderResourceView* texture() const { return compositeSrv_.Get(); }
     // Texture size, in the panel's native orientation.
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
@@ -42,14 +49,48 @@ public:
 private:
     bool createDuplication();
     bool copyFrameTexture(IDXGIResource* resource);
+    bool readPointerShape(IDXGIOutputDuplication* duplication, uint32_t bufferSize);
+    bool createCursorTexture(
+        const std::vector<uint8_t>& bgra,
+        uint32_t width,
+        uint32_t height,
+        Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srv);
+    void composeFrame();
 
     ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* context_ = nullptr;
     std::wstring outputDeviceName_;
 
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> textureSrv_;
+    // Clean desktop copy; the cursor is never drawn into this one.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> baseTexture_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> compositeTexture_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> compositeSrv_;
+
+    // Cursor compositing. Color cursor shapes carry no ordinary alpha: the
+    // alpha byte is a blend-mode flag, so decode produces a normal layer plus
+    // an optional inversion layer drawn with an XOR-style blend state.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> cursorTexture_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cursorSrv_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> cursorXorTexture_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cursorXorSrv_;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> cursorVs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> cursorPs_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cursorConstants_;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> cursorBlend_;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> cursorXorBlend_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> cursorSampler_;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> compositeRtv_;
+    std::vector<uint8_t> shapeScratch_;
+    int32_t cursorX_ = 0;
+    int32_t cursorY_ = 0;
+    int32_t cursorHotX_ = 0;
+    int32_t cursorHotY_ = 0;
+    uint32_t cursorWidth_ = 0;
+    uint32_t cursorHeight_ = 0;
+    bool cursorVisible_ = false;
+    bool cursorValid_ = false;
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;
