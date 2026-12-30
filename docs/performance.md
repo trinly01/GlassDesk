@@ -103,12 +103,18 @@ unpopulated on this platform (Modern Standby), so whole-system milliwatt
 attribution was not measurable - the engine-utilization numbers above are
 the actionable proxy.
 
-Consequence for prioritization: dirty-rectangle capture optimization
-remains unimplemented by choice, not oversight. It would cut memory
-bandwidth during partial-screen updates, but at the measured GPU load the
-expected battery win does not justify the plumbing complexity today. It
-stays on the roadmap as the first optimization to revisit if a future
-measurement (busier wall, higher refresh, hotter thermals) says otherwise.
+Update (same day, later): dirty-rectangle capture shipped anyway, because
+the benchmark measured aggregate GPU load while missing where the real
+cost concentrates - the cross-adapter CPU memcpy path (~1.2 ms per 1080p
+frame) that serves foreign-GPU outputs such as the primary monitor. The
+implementation copies only the union of DXGI dirty rectangles and move
+destinations: per-rect `CopySubresourceRegion` on the same-adapter path,
+per-rect row memcpy under `D3D11_MAP_WRITE_NO_OVERWRITE` on the
+cross-device path (the staging copy stays whole since it runs on the
+foreign adapter where bandwidth is cheap). Fallbacks preserve correctness:
+first frame, texture resize, rotated outputs, oversized rectangle lists,
+and dirty area beyond half the frame all take the full-copy path. The
+stats line reports `cp=partial/full` copy counts per activation.
 
 ## Text clarity budget
 

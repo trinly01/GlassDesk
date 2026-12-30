@@ -1052,6 +1052,14 @@ void run(const Options& options) {
         }
         return total;
     };
+    const auto totalCopies = [&](bool partial) {
+        uint64_t total = 0;
+        for (const CaptureSource& source : sources) {
+            total += partial ? source.duplication.partialCopies()
+                             : source.duplication.fullCopies();
+        }
+        return total;
+    };
 
     LONG lastCursorX = 0;
     LONG lastCursorY = 0;
@@ -1349,7 +1357,7 @@ void run(const Options& options) {
         if (seconds - statsStart >= 1.0) {
             const TrackerStats stats = tracker.stats();
             std::printf(
-                "fps=%.1f latency=%.1fms missed=%u idle=%u motion=%.4f imu=%llu gaps=%llu captured=%llu\n",
+                "fps=%.1f latency=%.1fms missed=%u idle=%u motion=%.4f imu=%llu gaps=%llu captured=%llu cp=%llu/%llu\n",
                 statsFrames / (seconds - statsStart),
                 static_cast<double>(target.pacer().latency()) * 1000.0 / ticksPerSecond,
                 target.pacer().missedFrames(),
@@ -1357,7 +1365,9 @@ void run(const Options& options) {
                 static_cast<double>(motionEma),
                 static_cast<unsigned long long>(stats.sensorPackets),
                 static_cast<unsigned long long>(stats.deviceTimestampGaps),
-                static_cast<unsigned long long>(totalCaptured()));
+                static_cast<unsigned long long>(totalCaptured()),
+                static_cast<unsigned long long>(totalCopies(true)),
+                static_cast<unsigned long long>(totalCopies(false)));
             std::fflush(stdout);
             statsStart = seconds;
             statsFrames = 0;

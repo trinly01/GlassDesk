@@ -66,6 +66,10 @@ public:
     // Quarter turns that bring the texture upright.
     uint32_t quarterTurns() const { return quarterTurns_; }
     uint64_t framesCaptured() const { return framesCaptured_; }
+    // Copy-mode counters: how many captured frames used the partial
+    // dirty-rectangle path versus a full-frame copy. Diagnostics only.
+    uint64_t partialCopies() const { return partialCopies_; }
+    uint64_t fullCopies() const { return fullCopies_; }
 
 private:
     bool createDuplication();
@@ -116,6 +120,12 @@ private:
     bool needsImage_ = true;
     uint64_t retryAtMs_ = 0;
     uint64_t framesCaptured_ = 0;
+    uint64_t partialCopies_ = 0;
+    uint64_t fullCopies_ = 0;
+    // Scratch for the per-frame dirty/move rectangle queries; resized only
+    // when the driver reports more rectangles than before.
+    std::vector<RECT> dirtyRects_;
+    std::vector<DXGI_OUTDUPL_MOVE_RECT> moveRects_;
 };
 
 } // namespace glassdesk

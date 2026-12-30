@@ -25,6 +25,33 @@ bool debugDumpEnabled() {
     return enabled;
 }
 
+// Fetches one frame's rectangle list (dirty or move) through the
+// duplication getters. Both reject a null buffer, so the scratch vector is
+// pre-sized and grown only when DXGI_ERROR_MORE_DATA reports the required
+// byte count. Must be called between AcquireNextFrame and ReleaseFrame.
+// Returns the number of rectangles written, or 0 on failure.
+template <typename RectT>
+UINT fetchFrameRects(
+    IDXGIOutputDuplication* duplication,
+    HRESULT (IDXGIOutputDuplication::*query)(UINT, RectT*, UINT*),
+    std::vector<RectT>& rects) {
+    if (rects.empty()) {
+        rects.resize(64);
+    }
+    UINT sizeOrCount = 0;
+    HRESULT hr = (duplication->*query)(
+        static_cast<UINT>(rects.size() * sizeof(RectT)), rects.data(), &sizeOrCount);
+    if (hr == DXGI_ERROR_MORE_DATA) {
+        rects.resize(sizeOrCount / sizeof(RectT));
+        hr = (duplication->*query)(
+            static_cast<UINT>(rects.size() * sizeof(RectT)), rects.data(), &sizeOrCount);
+    }
+    if (FAILED(hr)) {
+        return 0;
+    }
+    return sizeOrCount / sizeof(RectT);
+}
+
 } // namespace
 
 void DesktopDuplication::initialize(
@@ -184,6 +211,7 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
 
     D3D11_TEXTURE2D_DESC frameDesc{};
     frameTexture->GetDesc(&frameDesc);
+    bool textureRecreated = false;
     if (!baseTexture_ || width_ != frameDesc.Width || height_ != frameDesc.Height) {
         D3D11_TEXTURE2D_DESC copyDesc{};
         copyDesc.Width = frameDesc.Width;
@@ -208,10 +236,71 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
         }
         width_ = frameDesc.Width;
         height_ = frameDesc.Height;
+        textureRecreated = true;
+    }
+
+    // Partial-copy decision. The new frame already holds the correct final
+    // pixels everywhere, so the changed region is exactly the union of the
+    // driver's dirty rectangles and the move destinations - move sources
+    // need no reconstruction because their new content arrives as dirty
+    // coverage. Anything uncertain falls back to a full copy: a fresh or
+    // resized texture, a rotated output (rect coordinates are only trusted
+    // in the delivered texture space), an oversized rectangle list, or a
+    // dirty area beyond half the frame where per-rect overhead stops
+    // paying. The rect queries run once per acquired frame and feed both
+    // the decision and the copy below.
+    bool fullCopy = needsImage_ || textureRecreated || quarterTurns_ != 0;
+    UINT gotDirty = 0;
+    UINT gotMove = 0;
+    int64_t changedArea = 0;
+    if (!fullCopy) {
+        // The queries reject a null buffer outright, so fetch into a
+        // pre-sized scratch and grow only on DXGI_ERROR_MORE_DATA, which
+        // reports the required byte count through the same out-param.
+        gotDirty = fetchFrameRects(
+            duplication_.Get(), &IDXGIOutputDuplication::GetFrameDirtyRects, dirtyRects_);
+        gotMove = fetchFrameRects(
+            duplication_.Get(), &IDXGIOutputDuplication::GetFrameMoveRects, moveRects_);
+        const UINT rectTotal = gotDirty + gotMove;
+        if (rectTotal == 0) {
+            // A presented frame with no image delta: the persistent texture
+            // is already correct, so there is nothing to copy.
+            return true;
+        }
+        for (UINT i = 0; i < gotDirty; ++i) {
+            const RECT& r = dirtyRects_[i];
+            changedArea += static_cast<int64_t>(r.right - r.left) * (r.bottom - r.top);
+        }
+        for (UINT i = 0; i < gotMove; ++i) {
+            const RECT& r = moveRects_[i].DestinationRect;
+            changedArea += static_cast<int64_t>(r.right - r.left) * (r.bottom - r.top);
+        }
+        fullCopy = rectTotal > 256 ||
+            changedArea * 2 > static_cast<int64_t>(frameDesc.Width) * frameDesc.Height;
     }
 
     if (!crossDevice_) {
-        context_->CopyResource(baseTexture_.Get(), frameTexture.Get());
+        if (fullCopy) {
+            context_->CopyResource(baseTexture_.Get(), frameTexture.Get());
+            ++fullCopies_;
+            return true;
+        }
+        // Same-adapter partial path: one subresource copy per changed rect.
+        for (UINT i = 0; i < gotDirty; ++i) {
+            const RECT& r = dirtyRects_[i];
+            const D3D11_BOX box{static_cast<UINT>(r.left), static_cast<UINT>(r.top), 0,
+                static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), 1};
+            context_->CopySubresourceRegion(
+                baseTexture_.Get(), 0, r.left, r.top, 0, frameTexture.Get(), 0, &box);
+        }
+        for (UINT i = 0; i < gotMove; ++i) {
+            const RECT& r = moveRects_[i].DestinationRect;
+            const D3D11_BOX box{static_cast<UINT>(r.left), static_cast<UINT>(r.top), 0,
+                static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), 1};
+            context_->CopySubresourceRegion(
+                baseTexture_.Get(), 0, r.left, r.top, 0, frameTexture.Get(), 0, &box);
+        }
+        ++partialCopies_;
         return true;
     }
 
@@ -233,23 +322,56 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
             return false;
         }
     }
+    // The staging copy stays full-frame: it runs on the foreign adapter
+    // where GPU bandwidth is not the bottleneck, and keeping it whole means
+    // the CPU side can trust every source pixel it reads.
     foreignContext_->CopyResource(foreignStaging_.Get(), frameTexture.Get());
 
     D3D11_MAPPED_SUBRESOURCE source{};
     if (FAILED(foreignContext_->Map(foreignStaging_.Get(), 0, D3D11_MAP_READ, 0, &source))) {
         return false;
     }
+    // Partial frames must preserve the unchanged texels, so the map drops
+    // DISCARD for NO_OVERWRITE: the driver keeps prior contents and only
+    // the rect rows written below are replaced. Every partial update relies
+    // on the invariant that baseTexture_ always holds a complete correct
+    // image, which the full-copy path maintains.
+    const D3D11_MAP destMap = fullCopy ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
     D3D11_MAPPED_SUBRESOURCE dest{};
-    const HRESULT destHr = context_->Map(baseTexture_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &dest);
+    const HRESULT destHr = context_->Map(baseTexture_.Get(), 0, destMap, 0, &dest);
     if (FAILED(destHr)) {
         foreignContext_->Unmap(foreignStaging_.Get(), 0);
         return false;
     }
-    const uint32_t rowBytes = frameDesc.Width * 4;
-    for (uint32_t row = 0; row < frameDesc.Height; ++row) {
-        memcpy(static_cast<uint8_t*>(dest.pData) + static_cast<size_t>(row) * dest.RowPitch,
-            static_cast<const uint8_t*>(source.pData) + static_cast<size_t>(row) * source.RowPitch,
-            rowBytes);
+    if (fullCopy) {
+        const uint32_t rowBytes = frameDesc.Width * 4;
+        for (uint32_t row = 0; row < frameDesc.Height; ++row) {
+            memcpy(static_cast<uint8_t*>(dest.pData) + static_cast<size_t>(row) * dest.RowPitch,
+                static_cast<const uint8_t*>(source.pData) + static_cast<size_t>(row) * source.RowPitch,
+                rowBytes);
+        }
+        ++fullCopies_;
+    } else {
+        // Per-rect row segments: only the changed span of each row crosses
+        // the CPU boundary. This is where the 1.2 ms full-frame memcpy
+        // becomes proportional to actual desktop churn.
+        const auto copyRectRows = [&](const RECT& r) {
+            const uint32_t rowBytes = static_cast<uint32_t>(r.right - r.left) * 4;
+            const size_t xOffset = static_cast<size_t>(r.left) * 4;
+            for (LONG row = r.top; row < r.bottom; ++row) {
+                memcpy(
+                    static_cast<uint8_t*>(dest.pData) + static_cast<size_t>(row) * dest.RowPitch + xOffset,
+                    static_cast<const uint8_t*>(source.pData) + static_cast<size_t>(row) * source.RowPitch + xOffset,
+                    rowBytes);
+            }
+        };
+        for (UINT i = 0; i < gotDirty; ++i) {
+            copyRectRows(dirtyRects_[i]);
+        }
+        for (UINT i = 0; i < gotMove; ++i) {
+            copyRectRows(moveRects_[i].DestinationRect);
+        }
+        ++partialCopies_;
     }
     context_->Unmap(baseTexture_.Get(), 0);
     foreignContext_->Unmap(foreignStaging_.Get(), 0);
