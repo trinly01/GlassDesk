@@ -1275,6 +1275,7 @@ void run(const Options& options) {
             } else {
                 ++trackingAttempts;
                 trackingRetryAt = seconds + std::min(2.0 + 2.0 * trackingAttempts, 15.0);
+                std::cerr << "head tracking retry failed: " << error << std::endl;
             }
         }
 
