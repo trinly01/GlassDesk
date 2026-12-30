@@ -1,3 +1,6 @@
-// Application icon for the tray, the window, and the exe itself.
+// Application icons: normal when the glasses are connected, dimmed while
+// waiting for them. Used for the tray, the window, and the exe itself.
 #define IDI_GLASSDESK 101
+#define IDI_GLASSDESK_DIM 102
 IDI_GLASSDESK ICON "..\\..\\assets\\glassdesk.ico"
+IDI_GLASSDESK_DIM ICON "..\\..\\assets\\glassdesk-dim.ico"

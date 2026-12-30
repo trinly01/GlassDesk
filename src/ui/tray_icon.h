@@ -19,6 +19,7 @@ inline constexpr uint32_t kCmdRecenter = 1001;
 inline constexpr uint32_t kCmdQuit = 1002;
 inline constexpr uint32_t kCmdVirtualCountBase = 1010; // +count (0..3)
 inline constexpr uint32_t kCmdStartWithWindows = 1020;
+inline constexpr uint32_t kCmdInstallDriver = 1030;
 
 // Private window message for tray mouse events.
 inline constexpr UINT kTrayMessage = WM_APP + 1;
@@ -64,6 +65,22 @@ public:
         }
     }
 
+    // Glasses connection state: the tray is the persistent indicator, so
+    // the icon and tooltip always reflect whether the workspace is live.
+    void setStatus(HICON icon, const std::wstring& tooltip) {
+        if (!added_) {
+            return;
+        }
+        NOTIFYICONDATAW data{};
+        data.cbSize = sizeof(data);
+        data.hWnd = hwnd_;
+        data.uID = 1;
+        data.uFlags = NIF_ICON | NIF_TIP;
+        data.hIcon = icon;
+        wcsncpy_s(data.szTip, tooltip.c_str(), _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+
     void setTooltip(const std::wstring& tooltip) {
         if (!added_) {
             return;
@@ -103,6 +120,8 @@ public:
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(virtualMenu), L"Virtual monitors");
         AppendMenuW(menu, MF_STRING | (startWithWindows ? MF_CHECKED : 0),
             kCmdStartWithWindows, L"Start with Windows");
+        AppendMenuW(menu, MF_STRING, kCmdInstallDriver,
+            L"Install / repair virtual display driver...");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit GlassDesk");
 
