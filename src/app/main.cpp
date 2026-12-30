@@ -1743,6 +1743,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         // that locks out readers is useless for diagnosing a running system.
         // CRT freopen opens without read sharing, so the file is opened with
         // FILE_SHARE_READ explicitly and welded onto stdout/stderr handles.
+        // GUI-subsystem launches without a console (Explorer, autostart)
+        // give the CRT streams no valid fd at all, and _dup2 then fails
+        // silently with EBADF - logging was dead for exactly the launches
+        // that matter. Priming each stream with NUL first hands it a real
+        // fd for _dup2 to replace.
+        if (_fileno(stdout) < 0) {
+            FILE* nulStream = nullptr;
+            freopen_s(&nulStream, "NUL", "w", stdout);
+        }
+        if (_fileno(stderr) < 0) {
+            FILE* nulStream = nullptr;
+            freopen_s(&nulStream, "NUL", "w", stderr);
+        }
         const std::wstring logPath = glassdesk::settingsDirectory() + L"\\glassdesk.log";
         const HANDLE logHandle = CreateFileW(logPath.c_str(), GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
