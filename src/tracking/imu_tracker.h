@@ -50,6 +50,9 @@ private:
     void threadMain();
 
     OrientationBuffer buffer_;
+    Vec3 gyroSmooth_{};
+    Vec3 gyroAccel_{};
+    bool gyroSmoothValid_ = false;
     std::thread thread_;
     std::atomic<State> state_{State::Starting};
     std::atomic_bool stopRequested_{false};

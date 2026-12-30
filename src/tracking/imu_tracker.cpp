@@ -182,12 +182,34 @@ void ImuTracker::threadMain() {
 
             fusion.update(gyro, accel, dt);
 
+            // Exponential velocity estimate for prediction, time constant
+            // 5 ms: noise variance shrinks several-fold while velocity
+            // changes lag by far less than the prediction horizon tolerates.
+            // This signal also drives stillness detection in the render loop.
+            const float alpha = 1.0f - std::exp(-dt / 0.005f);
+            const Vec3 prevSmooth = gyroSmooth_;
+            gyroSmooth_ = gyroSmooth_ + (gyro - gyroSmooth_) * alpha;
+
+            // Angular acceleration for the second-order prediction term.
+            // Differentiating the already-smoothed velocity and low-passing
+            // over ~30 ms keeps the estimate clean at 1 kHz sample rate.
+            if (gyroSmoothValid_ && dt > 1e-6f) {
+                const Vec3 accelRaw = (gyroSmooth_ - prevSmooth) * (1.0f / dt);
+                const float accelAlpha = 1.0f - std::exp(-dt / 0.03f);
+                gyroAccel_ = gyroAccel_ + (accelRaw - gyroAccel_) * accelAlpha;
+            } else {
+                gyroAccel_ = Vec3{};
+                gyroSmoothValid_ = true;
+            }
+
             OrientationSample out;
             out.qpcTicks = hostTicks;
             out.accelNorm = accel.normalized();
             out.deviceNs = sample.timestampRaw;
             out.orientation = fusion.orientation();
             out.gyroRadPerSec = gyro;
+            out.gyroSmoothRadPerSec = gyroSmooth_;
+            out.gyroAccelRadPerSec2 = gyroAccel_;
             buffer_.push(out);
         }
 

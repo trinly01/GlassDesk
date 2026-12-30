@@ -13,6 +13,14 @@ struct OrientationSample {
     uint64_t deviceNs = 0;     // XREAL device timestamp, nanoseconds
     Quat orientation;          // fused orientation in the fusion earth frame
     Vec3 gyroRadPerSec{};      // calibrated body-frame angular velocity
+    // Short-window smoothed velocity for prediction. Extrapolating the raw
+    // velocity multiplies sensor noise by the prediction horizon straight
+    // into the render pose; smoothing costs a few ms of velocity lag, far
+    // below what constant-velocity prediction already tolerates.
+    Vec3 gyroSmoothRadPerSec{};
+    // Angular acceleration estimated from the smoothed gyro, for the
+    // second-order term of pose prediction.
+    Vec3 gyroAccelRadPerSec2{};
     Vec3 accelNorm{};            // normalized measured gravity/acceleration direction
 };
 
