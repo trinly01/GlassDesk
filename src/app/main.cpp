@@ -69,7 +69,7 @@ void printUsage() {
         L"  --no-tracking           render without the IMU (static wall)\n"
         L"  --record                start frame recording immediately (diagnostics)\n"
         L"  --fov-deg N             vertical field of view in degrees (default 23.5)\n"
-        L"  --predict-ms N          extra prediction past the start of scanout (default 8)\n"
+        L"  --predict-ms N          extra prediction past pipeline latency in ms (default 0)\n"
         L"  --latch-margin-ms N     head-pose sampling time before vertical blank (default 5)\n"
         L"  --help                  show this help\n"
         L"\n"
@@ -315,10 +315,11 @@ void run(const Options& options) {
     D3D11PresentTarget target;
     target.initialize(adapter.Get(), hwnd, width, height);
     target.setTiming(refreshHz, options.latchMarginMs);
-    // Photons for the middle rows arrive about half a scanout after the blank,
-    // so prediction reaches that far by default: 8 ms at 60 Hz, 4 ms at 120 Hz.
+    // Measured on-device: the pipeline-latency term alone lands the predicted
+    // pose closest to photon time; adding a scanout lead over-predicts and
+    // makes text swim during head motion.
     const float predictMs =
-        options.predictMs >= 0.0f ? options.predictMs : 500.0f / static_cast<float>(refreshHz);
+        options.predictMs >= 0.0f ? options.predictMs : 0.0f;
     SceneRenderer renderer;
     renderer.initialize(target.device());
     std::wcout << L"Glasses: " << output->deviceName << L" " << width << L"x" << height << L" @ "
@@ -371,6 +372,10 @@ void run(const Options& options) {
     uint32_t idleSkips = 0;
     double lastActiveSeconds = 0.0;
     float motionEma = 0.0f;
+    Quat displayedCamera;
+    bool poseFilterInit = false;
+    double lastRenderSeconds = 0.0;
+    float cutoffSmooth = 0.15f;
     std::cout << "Rendering. Ctrl+Alt+R = recenter, Ctrl+Alt+Q = quit." << std::endl;
 
     // The loop needs little CPU time but must wake promptly before each vertical
@@ -380,8 +385,12 @@ void run(const Options& options) {
     // Converts the freshest fusion output into a render-frame view pose.
     // `horizonSeconds` is how far beyond the sample time to predict.
     const auto computeView = [](const OrientationSample& sample, float horizonSeconds) {
+        // Second-order prediction: effective velocity = w + a*h/2 reproduces
+        // w*h + a*h^2/2 exactly under constant angular acceleration.
+        const Vec3 predGyro = sample.gyroSmoothRadPerSec +
+            sample.gyroAccelRadPerSec2 * (0.5f * horizonSeconds);
         return renderFromFusion(sample.orientation.integrateGyro(
-            sample.gyroRadPerSec, horizonSeconds));
+            predGyro, horizonSeconds));
     };
 
     // Squared quaternion chord distance, sign-independent; 1.5e-7 is about
@@ -464,7 +473,7 @@ void run(const Options& options) {
         // catches drift too slow for the velocity threshold, and the dwell
         // time keeps rendering continuous while any motion is ongoing.
         if (haveSample) {
-            motionEma += (sample.gyroRadPerSec.length() - motionEma) * 0.15f;
+            motionEma += (sample.gyroSmoothRadPerSec.length() - motionEma) * 0.15f;
         }
         // 0.02 rad/s is about 1.1 deg/s: above the measured noise floor of the
         // gyro magnitude at rest (about 0.01) and far below even careful head
@@ -518,19 +527,65 @@ void run(const Options& options) {
                     ticksPerSecond;
             const Quat view = computeView(
                 sample, static_cast<float>(std::clamp(horizon, 0.0, 0.05)));
+            bool snapped = false;
             if (recenter) {
                 recenterInverse = recenterReference(view).conjugate();
                 recenter = false;
+                snapped = true;
             }
             camera = recenterInverse * view;
             // The idle comparison pose must be free of extrapolation, just
             // like the rough estimate it is compared against; extrapolation
             // noise would otherwise cause a few needless renders every second.
             lastCamera = recenterInverse * computeView(sample, 0.0f);
+
+            // Adaptive low-pass on the rendered pose, the SO(3) form of the
+            // 1€ filter: the cutoff frequency rises with measured head speed,
+            // so the pose is heavily smoothed while still (the measured wander
+            // is about 0.15 degrees peak-to-peak) and nearly unfiltered during
+            // motion. The displayed pose always approaches the measured one
+            // continuously, so unlike a hard freeze there are no teleports
+            // when stillness detection flickers.
+            //
+            // A deadzone separates the regimes: the gyro magnitude noise floor
+            // sits near 0.01 rad/s while deliberate motion starts above
+            // ~0.04 rad/s, so speeds under ~1.4 deg/s keep the floor cutoff
+            // and even slow pans open the filter fully. Without it the filter
+            // lagged slow reading-speed pans just enough to feel like swim.
+            //
+            // The cutoff target is low-passed (~60 ms): motionEma flickers
+            // around the deadzone at slow speeds, and an unfiltered cutoff
+            // would bang between floor and open, making the pose stutter —
+            // the same failure mode as the old binary freeze. Smoothing the
+            // cutoff averages the flicker away while real motion still opens
+            // the filter within a few frames.
+            if (!poseFilterInit || snapped) {
+                displayedCamera = camera;
+                poseFilterInit = true;
+            } else {
+                const float dt = static_cast<float>(std::clamp(
+                    seconds - lastRenderSeconds, 0.002, 0.05));
+                const float excess =
+                    motionEma > 0.025f ? motionEma - 0.025f : 0.0f;
+                const float cutoffTarget = 0.15f + 3000.0f * excess;  // Hz
+                cutoffSmooth += (cutoffTarget - cutoffSmooth) *
+                    (1.0f - std::exp(-dt / 0.06f));
+                const float omega = 6.2831853f * cutoffSmooth * dt;
+                const float alpha = omega / (1.0f + omega);
+                const Vec3 delta =
+                    (displayedCamera.conjugate() * camera).toRotationVector();
+                displayedCamera = (displayedCamera *
+                                   Quat::fromRotationVector(delta * alpha))
+                                      .normalized();
+                camera = displayedCamera;
+            }
+        } else {
+            poseFilterInit = false;
         }
 
         haveRendered = true;
         lastCaptured = duplication.framesCaptured();
+        lastRenderSeconds = seconds;
 
         renderer.render(
             target, camera, options.verticalFovDeg * 3.14159265f / 180.0f,

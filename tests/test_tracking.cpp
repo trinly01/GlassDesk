@@ -167,7 +167,21 @@ void testFramePacer() {
 
 } // namespace
 
+void testRotationVectorRoundTrip() {
+    const Vec3 axes[] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0.3f, -0.5f, 0.8f}};
+    for (const Vec3& axis : axes) {
+        for (float degrees : {0.01f, 1.0f, 45.0f, 170.0f}) {
+            const Vec3 v = axis.normalized() * (degrees * kDeg);
+            const Quat q = Quat::fromRotationVector(v);
+            const Vec3 back = q.toRotationVector();
+            CHECK((back - v).length() < 1e-4f);
+        }
+    }
+    CHECK((Quat::identity().toRotationVector()).length() < 1e-6f);
+}
+
 int main() {
+    testRotationVectorRoundTrip();
     testGravitySeedAndDriftCorrection();
     testRecoversFromWrongTilt();
     testViewAxes();

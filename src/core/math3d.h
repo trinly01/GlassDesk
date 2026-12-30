@@ -64,6 +64,32 @@ struct Quat {
         return v + t * w + qv.cross(t);
     }
 
+    // Logarithm: rotation vector (axis * angle in radians), shortest path.
+    Vec3 toRotationVector() const {
+        Quat q = *this;
+        if (q.w < 0) {
+            q = {-q.w, -q.x, -q.y, -q.z};
+        }
+        const float xyzLen = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
+        if (xyzLen < 1e-8f) {
+            return {2.0f * q.x, 2.0f * q.y, 2.0f * q.z};
+        }
+        const float half = std::atan2(xyzLen, q.w);
+        const float scale = 2.0f * half / xyzLen;
+        return {q.x * scale, q.y * scale, q.z * scale};
+    }
+
+    // Exponential map: rotation vector -> quaternion.
+    static Quat fromRotationVector(const Vec3& v) {
+        const float len = v.length();
+        if (len < 1e-8f) {
+            return {1.0f, 0.5f * v.x, 0.5f * v.y, 0.5f * v.z};
+        }
+        const float half = 0.5f * len;
+        const float s = std::sin(half) / len;
+        return {std::cos(half), v.x * s, v.y * s, v.z * s};
+    }
+
     // Integrate angular velocity (rad/s, body frame) over dt seconds.
     Quat integrateGyro(const Vec3& gyroRadPerSec, float dt) const {
         const Quat omega{0, gyroRadPerSec.x, gyroRadPerSec.y, gyroRadPerSec.z};
