@@ -232,8 +232,13 @@ HWND createBorderlessWindow(int32_t left, int32_t top, int width, int height) {
     wc.lpszClassName = L"GlassDeskWindow";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
+    // TOOLWINDOW keeps the surface out of the taskbar and Alt+Tab: the
+    // window is a passive output surface that accepts no input, so offering
+    // it as a switchable task violates the meaning of both. The tray icon
+    // is the app's only shell presence by design.
     const HWND hwnd = CreateWindowExW(
-        WS_EX_NOACTIVATE | WS_EX_TOPMOST, wc.lpszClassName, L"GlassDesk", WS_POPUP,
+        WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        wc.lpszClassName, L"GlassDesk", WS_POPUP,
         left, top, width, height, nullptr, nullptr, wc.hInstance, nullptr);
     if (hwnd == nullptr) {
         throw std::runtime_error("failed to create the window");
