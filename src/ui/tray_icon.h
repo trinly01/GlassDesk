@@ -148,7 +148,7 @@ public:
             const wchar_t* label;
         } distances[] = {
             {1.6f, L"Near (larger panels)"},
-            {2.2f, L"Default"},
+            {2.2f, L"Default\tCtrl+Win+Del"},
             {2.8f, L"Far (smaller panels)"},
         };
         for (uint32_t i = 0; i < 3; ++i) {
