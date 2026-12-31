@@ -284,6 +284,36 @@ BOOL CALLBACK foreignTopmostProc(HWND candidate, LPARAM param) {
     return TRUE;
 }
 
+// Picks the leftmost monitor rect that does not intersect the glasses
+// display - the sweep's refuge target. Every attached output is a wall
+// panel except the glasses one, so virtuals, the primary, and secondary
+// physical monitors are all equally valid; enumerating monitors directly
+// covers topologies the virtualNames list cannot (no virtuals attached,
+// stale names mid-reconcile, secondary panels).
+struct SweepTargetPick {
+    RECT best{};
+    bool have = false;
+    const RECT* exclude = nullptr;
+};
+
+BOOL CALLBACK sweepTargetProc(HMONITOR monitor, HDC, LPRECT, LPARAM param) {
+    auto* pick = reinterpret_cast<SweepTargetPick*>(param);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) {
+        return TRUE;
+    }
+    RECT overlap{};
+    if (IntersectRect(&overlap, &info.rcMonitor, pick->exclude)) {
+        return TRUE;
+    }
+    if (!pick->have || info.rcMonitor.left < pick->best.left) {
+        pick->best = info.rcMonitor;
+        pick->have = true;
+    }
+    return TRUE;
+}
+
 // Foreign always-on-top windows outrank this one in the topmost band by
 // recency: Snipping Tool's frozen capture overlay is the common case, and
 // while it covers the glasses output DWM stops composing our frames, so the
@@ -1706,10 +1736,9 @@ void run(const Options& options) {
         // The glasses display has no usable desktop of its own - the
         // compositor covers it - yet Windows still places windows there:
         // they end up stranded and invisible under the wall. Sweep strays
-        // onto the leftmost virtual monitor so the wall keeps them
-        // visible, falling back to the primary output when no virtuals
-        // are attached. A once-a-second poll with cheap center tests is
-        // the right cost: event hooks would fire for every window move
+        // onto the leftmost non-overlapping monitor so the wall keeps them
+        // visible. A once-a-second poll with cheap center tests is the
+        // right cost: event hooks would fire for every window move
         // system-wide. Skipped while the user is dragging anything.
         if (seconds - lastGlassesSweep >= 1.0) {
             lastGlassesSweep = seconds;
@@ -1720,45 +1749,17 @@ void run(const Options& options) {
                 // output IS the primary monitor and no virtuals are
                 // attached, the primary fallback makes target equal to
                 // the glasses rect and the guard would cascade-stack the
-                // entire desktop every second. Try every virtual, leftmost
-                // first, skipping any that overlaps the glasses rect - a
-                // partially overlapping leftmost virtual (mixed-DPI or
-                // clone topology) must not disable the guard forever. The
-                // primary is the last resort; bail only when nothing safe
-                // remains, and say so once rather than every second.
-                RECT targetRect{};
-                bool haveTarget = false;
-                RECT overlap{};
-                for (const std::wstring& name : virtualNames) {
-                    DEVMODEW mode{};
-                    mode.dmSize = sizeof(mode);
-                    if (!EnumDisplaySettingsExW(name.c_str(), ENUM_CURRENT_SETTINGS,
-                                                &mode, 0)) {
-                        continue;
-                    }
-                    const RECT rect{mode.dmPosition.x, mode.dmPosition.y,
-                        mode.dmPosition.x + static_cast<int>(mode.dmPelsWidth),
-                        mode.dmPosition.y + static_cast<int>(mode.dmPelsHeight)};
-                    if (IntersectRect(&overlap, &rect, &glassesRect)) {
-                        continue;
-                    }
-                    if (!haveTarget || rect.left < targetRect.left) {
-                        targetRect = rect;
-                        haveTarget = true;
-                    }
-                }
-                if (!haveTarget) {
-                    MONITORINFO primary{};
-                    primary.cbSize = sizeof(primary);
-                    const HMONITOR primaryHandle =
-                        MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-                    if (GetMonitorInfoW(primaryHandle, &primary) &&
-                        !IntersectRect(&overlap, &primary.rcMonitor, &glassesRect)) {
-                        targetRect = primary.rcMonitor;
-                        haveTarget = true;
-                    }
-                }
-                if (haveTarget) {
+                // entire desktop every second. Any intersection means the
+                // target is not a safe refuge; sit this out. The leftmost
+                // non-overlapping monitor wins - every output except the
+                // glasses one is a wall panel, so virtuals, primary, and
+                // secondary panels are all valid refuges.
+                SweepTargetPick pick{};
+                pick.exclude = &glassesRect;
+                EnumDisplayMonitors(nullptr, nullptr, sweepTargetProc,
+                                    reinterpret_cast<LPARAM>(&pick));
+                if (pick.have) {
+                    const RECT targetRect = pick.best;
                     int blocked = 0;
                     const int relocated = relocateStrayWindows(
                         glassesRect, targetRect, GetCurrentProcessId(), &blocked);

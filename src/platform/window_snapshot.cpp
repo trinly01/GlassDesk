@@ -184,12 +184,6 @@ BOOL CALLBACK sweepWindowProc(HWND hwnd, LPARAM param) {
     if (processId == context->ownPid || isShellWindow(hwnd)) {
         return TRUE;
     }
-    // Tool windows are auxiliary UI anchored to an owner (floating
-    // palettes, helper surfaces); the capture filter skips them for the
-    // same reason - relocating one strands it detached from its context.
-    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) {
-        return TRUE;
-    }
     WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
     if (!GetWindowPlacement(hwnd, &placement)) {
         return TRUE;
@@ -199,7 +193,8 @@ BOOL CALLBACK sweepWindowProc(HWND hwnd, LPARAM param) {
     // stay maximized on the source and be "moved" every sweep forever.
     // Normalize to SW_SHOWNORMAL and flag restore-to-maximized so Windows
     // re-maximizes it onto the monitor containing the new normal rect.
-    if (placement.showCmd == SW_SHOWMAXIMIZED) {
+    const bool wasMaximized = placement.showCmd == SW_SHOWMAXIMIZED;
+    if (wasMaximized) {
         placement.showCmd = SW_SHOWNORMAL;
         placement.flags |= WPF_RESTORETOMAXIMIZED;
     }
@@ -254,6 +249,13 @@ BOOL CALLBACK sweepWindowProc(HWND hwnd, LPARAM param) {
     placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
     if (SetWindowPlacement(hwnd, &placement)) {
         ++context->relocated;
+        if (wasMaximized) {
+            // WPF_RESTORETOMAXIMIZED is best-effort across window
+            // managers; an explicit maximize is deterministic and a no-op
+            // when the flag already did its job. Async so a hung target
+            // cannot stall the render thread.
+            ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        }
     } else {
         // Elevated windows silently refuse; counting them surfaces the
         // otherwise invisible failure in the log.
