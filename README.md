@@ -36,7 +36,7 @@ Tray menu:
 - **Wall size** — near/default/far presets for panel scale; fine-grained zoom is Ctrl+Win+Plus/Minus with instant feedback.
 - **Start with Windows** — per-user autostart toggle.
 - **Install / repair virtual display driver...** — elevated reinstall flow.
-- **Quit** (also Ctrl+Win+End).
+- **Quit** (also Ctrl+Win+Del).
 
 Topology arrangement, resolution, orientation and primary selection are edited in Windows Settings — the wall mirrors them live, deliberately.
 

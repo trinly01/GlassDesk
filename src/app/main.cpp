@@ -102,7 +102,7 @@ void printUsage() {
         L"\n"
         L"Hotkeys (work from any app):\n"
         L"  Ctrl+Win+R    recenter\n"
-        L"  Ctrl+Win+End  quit\n"
+        L"  Ctrl+Win+Del  quit\n"
         L"  Ctrl+Win+F9   start/stop frame recording (diagnostics)\n"
         L"  Ctrl+Win+Home reset wall size to default\n"
         L"  Ctrl+Win +/-  wall zoom in/out\n";
@@ -398,11 +398,12 @@ constexpr float kDefaultWallDistanceMeters = 2.2f;
 
 // Key choices avoid documented shell reservations in the Win+Ctrl space:
 // Ctrl+Win+Q is Quick Assist, Ctrl+Win+digit switches taskbar-pinned apps,
-// and Ctrl+Win+arrows/D/F4 handle virtual desktops. End and Home carry no
-// shell meaning and read naturally as "end session" and "home position".
+// Ctrl+Win+arrows are snap/virtual-desktop behavior, Ctrl+Win+Space
+// switches input language, and Ctrl+Win+C/M/N/O/Enter are accessibility.
+// Delete, End and Home carry no shell meaning.
 void registerHotkeys() {
     const struct { Hotkey id; UINT key; } hotkeys[] = {
-        {kRecenter, 'R'}, {kQuit, VK_END}, {kRecord, VK_F9},
+        {kRecenter, 'R'}, {kQuit, VK_DELETE}, {kRecord, VK_F9},
         // Both the row key and the numpad key for each direction: which one
         // a handheld or keyboard actually has varies.
         {kZoomIn, VK_OEM_PLUS}, {kZoomIn, VK_ADD},
@@ -1379,7 +1380,7 @@ void run(const Options& options) {
     int lastGuardBlocked = -1;
     bool guardDisabledLogged = false;
     float cutoffSmooth = 0.15f;
-    std::cout << "Rendering. Ctrl+Win+R = recenter, Ctrl+Win+End = quit." << std::endl;
+    std::cout << "Rendering. Ctrl+Win+R = recenter, Ctrl+Win+Del = quit." << std::endl;
 
     // The loop needs little CPU time but must wake promptly before each vertical
     // blank, even when other apps keep every core busy.
@@ -2084,7 +2085,7 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
             g_recenterRequested = false;
             // The hotkeys are registered to this thread inside run() and
             // outlive the activation, but this loop never pumped messages:
-            // Ctrl+Win+End was dead while parked and any queued WM_HOTKEY
+            // Ctrl+Win+Del was dead while parked and any queued WM_HOTKEY
             // stale-fired on the next activation. Pump here so quit works
             // and nothing leaks into the next compositor session.
             MSG parkedMessage{};

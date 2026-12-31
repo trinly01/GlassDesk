@@ -162,7 +162,7 @@ public:
         AppendMenuW(menu, MF_STRING, kCmdInstallDriver,
             L"Install / repair virtual display driver...");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit GlassDesk\tCtrl+Win+End");
+        AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit GlassDesk\tCtrl+Win+Del");
 
         POINT cursor{};
         GetCursorPos(&cursor);
