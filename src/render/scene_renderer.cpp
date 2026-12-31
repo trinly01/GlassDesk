@@ -193,6 +193,9 @@ void SceneRenderer::render(
     ID3D11RenderTargetView* rtv = target.backBufferRtv();
     context->ClearRenderTargetView(rtv, clearColor);
     context->OMSetRenderTargets(1, &rtv, nullptr);
+    // Panels are opaque: blend state must not depend on whatever a previous
+    // pass or frame left behind.
+    context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
     const CD3D11_VIEWPORT viewport(0.0f, 0.0f, width, height);
     context->RSSetViewports(1, &viewport);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);

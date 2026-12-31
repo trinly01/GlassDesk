@@ -41,8 +41,12 @@ public:
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
 
-    // Debug: writes the current backbuffer as a BMP. Returns false on failure.
-    bool dumpBackbufferToFile(const char* path);
+    // Debug frame capture, split for the render loop: snapshot() copies the
+    // backbuffer into a persistent staging texture and must run before
+    // present() discards it; writeSnapshotToFile() does the blocking map
+    // and encode afterwards, in the slack past the present.
+    bool snapshotBackbuffer();
+    bool writeSnapshotToFile(const char* path);
 
 private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
@@ -50,6 +54,9 @@ private:
     Microsoft::WRL::ComPtr<IDXGISwapChain2> swapChain_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> backBufferRtv_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> recordStaging_;
+    uint32_t recordStagingWidth_ = 0;
+    uint32_t recordStagingHeight_ = 0;
     HANDLE frameLatencyWaitable_ = nullptr;
     HANDLE latchTimer_ = nullptr;
     FramePacer pacer_;

@@ -78,7 +78,13 @@ struct Options {
     bool help = false;
     float verticalFovDeg = 23.5f;
     float predictMs = -1.0f;  // negative: half the frame period
-    float latchMarginMs = 5.0f;
+    // The margin is also the decay floor of the adaptive controller
+    // (FramePacer::minMargin_), so this value pins pose-to-photon latency
+    // permanently, not just at startup. Render work after the latch is a
+    // handful of draws plus a Present call - well under a millisecond - and
+    // missed frames step the margin up on their own, so a low floor costs
+    // nothing steady-state.
+    float latchMarginMs = 3.0f;
 };
 
 void printUsage() {
@@ -441,24 +447,32 @@ public:
     bool recording() const { return recording_; }
 
     // Call before presenting: the backbuffer is not readable afterwards.
-    // Orientations are logged for every frame; bitmaps only every eighth,
-    // because writing them costs milliseconds on the render thread.
+    // The bitmap snapshot is only a GPU-side copy here; the blocking map
+    // and encode happen in flush() after the present, where the frame's
+    // slack absorbs them instead of the latch-to-present window.
     void record(D3D11PresentTarget& target, double seconds, const Quat& camera, const Quat& fused) {
         if (!recording_ || index_ >= kMaxFrames * kStride) {
             return;
         }
         const int iteration = index_++;
-        if (iteration % kStride == 0) {
-            const int frame = iteration / kStride;
-            char path[64];
-            std::snprintf(path, sizeof(path), "frames/frame%04d.bmp", frame);
-            target.dumpBackbufferToFile(path);
+        if (iteration % kStride == 0 && target.snapshotBackbuffer()) {
+            pendingFrame_ = iteration / kStride;
         }
         log_ << iteration << ',' << seconds;
         for (const Quat& q : {camera, fused}) {
             log_ << ',' << q.w << ',' << q.x << ',' << q.y << ',' << q.z;
         }
         log_ << '\n';
+    }
+
+    // Call after presenting: writes any pending snapshot to disk.
+    void flush(D3D11PresentTarget& target) {
+        if (pendingFrame_ >= 0) {
+            char path[64];
+            std::snprintf(path, sizeof(path), "frames/frame%04d.bmp", pendingFrame_);
+            target.writeSnapshotToFile(path);
+            pendingFrame_ = -1;
+        }
     }
 
 private:
@@ -468,6 +482,7 @@ private:
     std::ofstream log_;
     bool recording_ = false;
     int index_ = 0;
+    int pendingFrame_ = -1;
 };
 
 // One captured desktop output feeding one wall panel.
@@ -1573,21 +1588,24 @@ void run(const Options& options) {
 
         // Capture polling is cheap and non-blocking, and must keep running
         // even while idle or new desktop frames would never be noticed.
-        for (size_t i = 0; i < sources.size(); ++i) {
-            CaptureSource& source = sources[i];
-            source.duplication.updateFrame();
-            if (source.duplication.texture() != nullptr) {
-                SpatialPanel& panel = panelStorage[panelBySource[i]];
-                panel.texture = source.duplication.texture();
-                panel.quarterTurns = source.duplication.quarterTurns();
-                float aspect = static_cast<float>(source.duplication.height()) /
-                    static_cast<float>(source.duplication.width());
-                if (panel.quarterTurns % 2 != 0) {
-                    aspect = 1.0f / aspect;
+        const auto pollCapture = [&]() {
+            for (size_t i = 0; i < sources.size(); ++i) {
+                CaptureSource& source = sources[i];
+                source.duplication.updateFrame();
+                if (source.duplication.texture() != nullptr) {
+                    SpatialPanel& panel = panelStorage[panelBySource[i]];
+                    panel.texture = source.duplication.texture();
+                    panel.quarterTurns = source.duplication.quarterTurns();
+                    float aspect = static_cast<float>(source.duplication.height()) /
+                        static_cast<float>(source.duplication.width());
+                    if (panel.quarterTurns % 2 != 0) {
+                        aspect = 1.0f / aspect;
+                    }
+                    panel.heightMeters = panel.widthMeters * aspect;
                 }
-                panel.heightMeters = panel.widthMeters * aspect;
             }
-        }
+        };
+        pollCapture();
 
         // Cursor sprite: the position is sampled fresh every render frame,
         // which is what makes mouse movement perfectly smooth at full render
@@ -1867,6 +1885,14 @@ void run(const Options& options) {
         target.waitForFrameSlot(500);
         const int64_t latchTime = target.waitForLatch();
 
+        // Late acquire: the loop-top poll predates the frame-latency wait,
+        // so anything the desktop produced during that wait would otherwise
+        // present a full refresh late. A second non-blocking pass here costs
+        // microseconds when nothing new arrived and picks up the youngest
+        // possible desktop image when it did. AcquireNextFrame collapses
+        // pending frames, so this never duplicates copies.
+        pollCapture();
+
         // With no fresh sample, hold the last measured pose rather than
         // snapping to the identity orientation: a frozen-but-correct wall
         // beats a wall that jumps to face forward during a tracking gap.
@@ -1942,6 +1968,7 @@ void run(const Options& options) {
             static_cast<float>(seconds), panelStorage);
         recorder.record(target, seconds, camera, sample.orientation);
         target.present(latchTime);
+        recorder.flush(target);
         ++statsFrames;
     }
 

@@ -187,20 +187,39 @@ ComPtr<IDXGIAdapter1> findAdapterForOutput(const std::wstring& outputDeviceName)
     return nullptr;
 }
 
-bool D3D11PresentTarget::dumpBackbufferToFile(const char* path) {
+// The snapshot/encode split exists for the render loop's benefit: the copy
+// is a cheap GPU-side operation that must happen before Present discards
+// the backbuffer, while the map and file write are milliseconds of blocking
+// that belong in the slack after Present, not in the latch-to-present
+// window they used to inflate.
+bool D3D11PresentTarget::snapshotBackbuffer() {
     D3D11_TEXTURE2D_DESC desc{};
     backBuffer_->GetDesc(&desc);
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    desc.MiscFlags = 0;
-    ComPtr<ID3D11Texture2D> staging;
-    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &staging))) {
+    if (!recordStaging_ || recordStagingWidth_ != desc.Width ||
+        recordStagingHeight_ != desc.Height) {
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        desc.MiscFlags = 0;
+        recordStaging_.Reset();
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &recordStaging_))) {
+            return false;
+        }
+        recordStagingWidth_ = desc.Width;
+        recordStagingHeight_ = desc.Height;
+    }
+    context_->CopyResource(recordStaging_.Get(), backBuffer_.Get());
+    return true;
+}
+
+bool D3D11PresentTarget::writeSnapshotToFile(const char* path) {
+    if (!recordStaging_) {
         return false;
     }
-    context_->CopyResource(staging.Get(), backBuffer_.Get());
+    D3D11_TEXTURE2D_DESC desc{};
+    recordStaging_->GetDesc(&desc);
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+    if (FAILED(context_->Map(recordStaging_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
         return false;
     }
 
@@ -222,7 +241,7 @@ bool D3D11PresentTarget::dumpBackbufferToFile(const char* path) {
         file.write(
             static_cast<const char*>(mapped.pData) + size_t{y} * mapped.RowPitch, desc.Width * 4);
     }
-    context_->Unmap(staging.Get(), 0);
+    context_->Unmap(recordStaging_.Get(), 0);
     return file.good();
 }
 
