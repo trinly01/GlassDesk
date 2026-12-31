@@ -103,7 +103,8 @@ void printUsage() {
         L"Hotkeys (work from any app):\n"
         L"  Ctrl+Alt+R    recenter\n"
         L"  Ctrl+Alt+Q    quit\n"
-        L"  Ctrl+Alt+F9   start/stop frame recording (diagnostics)\n";
+        L"  Ctrl+Alt+F9   start/stop frame recording (diagnostics)\n"
+        L"  Ctrl+Alt+0    reset wall size to default\n";
 }
 
 bool parseOptions(int argc, wchar_t* argv[], Options& options) {
@@ -350,7 +351,11 @@ uint32_t refreshRateIfUnchanged(const DxgiOutputInfo& output, uint32_t width, ui
     return unchanged ? mode.dmDisplayFrequency : 0;
 }
 
-enum Hotkey { kRecenter = 1, kQuit, kRecord, kZoomIn, kZoomOut };
+enum Hotkey { kRecenter = 1, kQuit, kRecord, kZoomIn, kZoomOut, kWallReset };
+
+// Default eye-to-wall distance; Ctrl+Alt+0 restores it, matching the
+// Ctrl+0 "reset zoom" convention. Range is enforced at load below.
+constexpr float kDefaultWallDistanceMeters = 2.2f;
 
 void registerHotkeys() {
     const struct { Hotkey id; UINT key; } hotkeys[] = {
@@ -358,7 +363,8 @@ void registerHotkeys() {
         // Both the row key and the numpad key for each direction: which one
         // a handheld or keyboard actually has varies.
         {kZoomIn, VK_OEM_PLUS}, {kZoomIn, VK_ADD},
-        {kZoomOut, VK_OEM_MINUS}, {kZoomOut, VK_SUBTRACT}};
+        {kZoomOut, VK_OEM_MINUS}, {kZoomOut, VK_SUBTRACT},
+        {kWallReset, '0'}, {kWallReset, VK_NUMPAD0}};
     for (const auto& hotkey : hotkeys) {
         if (!RegisterHotKey(
                 nullptr, hotkey.id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, hotkey.key)) {
@@ -1131,7 +1137,7 @@ void run(const Options& options) {
     // any distance. Persisted, adjustable live from hotkeys or the tray.
     float wallDistanceMeters = loadSettings().wallDistanceMeters;
     if (wallDistanceMeters < 1.4f || wallDistanceMeters > 4.5f) {
-        wallDistanceMeters = 2.2f;
+        wallDistanceMeters = kDefaultWallDistanceMeters;
     }
     g_wallDistanceCm = static_cast<int>(wallDistanceMeters * 100.0f + 0.5f);
 
@@ -1381,6 +1387,7 @@ void run(const Options& options) {
     uint64_t lastCursorGen = 0;
     bool zoomInRequested = false;
     bool zoomOutRequested = false;
+    bool wallResetRequested = false;
 
     // Pickup auto-recenter. The first frame of an activation adopts the gaze
     // blindly, which is wrong whenever the glasses were plugged in resting
@@ -1426,6 +1433,7 @@ void run(const Options& options) {
                 case kRecord: recorder.toggle(); break;
                 case kZoomIn: zoomInRequested = true; break;
                 case kZoomOut: zoomOutRequested = true; break;
+                case kWallReset: wallResetRequested = true; break;
                 }
             }
             DispatchMessageW(&message);
@@ -1479,7 +1487,10 @@ void run(const Options& options) {
             arrangePanels();
         };
         // Multiplicative steps feel uniform; twelve percent per keypress.
-        if (zoomInRequested || zoomOutRequested) {
+        if (wallResetRequested) {
+            wallResetRequested = false;
+            applyWallDistance(kDefaultWallDistanceMeters);
+        } else if (zoomInRequested || zoomOutRequested) {
             const float factor = zoomInRequested ? 1.0f / 1.12f : 1.12f;
             const float zoomTarget = wallDistanceMeters * factor;
             zoomInRequested = false;
