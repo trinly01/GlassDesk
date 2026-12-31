@@ -155,8 +155,10 @@ bool isShellWindow(HWND hwnd) {
         return false;
     }
     return wcscmp(className, L"Shell_TrayWnd") == 0 ||
+        wcscmp(className, L"Shell_SecondaryTrayWnd") == 0 ||
         wcscmp(className, L"Progman") == 0 ||
-        wcscmp(className, L"WorkerW") == 0;
+        wcscmp(className, L"WorkerW") == 0 ||
+        wcscmp(className, L"DV2ControlHost") == 0;
 }
 
 BOOL CALLBACK sweepWindowProc(HWND hwnd, LPARAM param) {

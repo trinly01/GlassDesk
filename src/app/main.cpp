@@ -101,10 +101,11 @@ void printUsage() {
         L"  --help                  show this help\n"
         L"\n"
         L"Hotkeys (work from any app):\n"
-        L"  Ctrl+Alt+R    recenter\n"
-        L"  Ctrl+Alt+Q    quit\n"
-        L"  Ctrl+Alt+F9   start/stop frame recording (diagnostics)\n"
-        L"  Ctrl+Alt+0    reset wall size to default\n";
+        L"  Ctrl+Win+R    recenter\n"
+        L"  Ctrl+Win+Q    quit\n"
+        L"  Ctrl+Win+F9   start/stop frame recording (diagnostics)\n"
+        L"  Ctrl+Win+0    reset wall size to default\n"
+        L"  Ctrl+Win +/-  wall zoom in/out\n";
 }
 
 bool parseOptions(int argc, wchar_t* argv[], Options& options) {
@@ -304,11 +305,11 @@ BOOL CALLBACK sweepTargetProc(HMONITOR monitor, HDC, LPRECT, LPARAM param) {
         return TRUE;
     }
     RECT overlap{};
-    if (IntersectRect(&overlap, &info.rcMonitor, pick->exclude)) {
+    if (IntersectRect(&overlap, &info.rcWork, pick->exclude)) {
         return TRUE;
     }
-    if (!pick->have || info.rcMonitor.left < pick->best.left) {
-        pick->best = info.rcMonitor;
+    if (!pick->have || info.rcWork.left < pick->best.left) {
+        pick->best = info.rcWork;
         pick->have = true;
     }
     return TRUE;
@@ -383,7 +384,7 @@ uint32_t refreshRateIfUnchanged(const DxgiOutputInfo& output, uint32_t width, ui
 
 enum Hotkey { kRecenter = 1, kQuit, kRecord, kZoomIn, kZoomOut, kWallReset };
 
-// Default eye-to-wall distance; Ctrl+Alt+0 restores it, matching the
+// Default eye-to-wall distance; Ctrl+Win+0 restores it, matching the
 // Ctrl+0 "reset zoom" convention. Range is enforced at load below.
 constexpr float kDefaultWallDistanceMeters = 2.2f;
 
@@ -397,7 +398,7 @@ void registerHotkeys() {
         {kWallReset, '0'}, {kWallReset, VK_NUMPAD0}};
     for (const auto& hotkey : hotkeys) {
         if (!RegisterHotKey(
-                nullptr, hotkey.id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, hotkey.key)) {
+                nullptr, hotkey.id, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, hotkey.key)) {
             std::cerr << "hotkey " << hotkey.id << " is already used by another app\n";
         }
     }
@@ -1366,7 +1367,7 @@ void run(const Options& options) {
     int lastGuardBlocked = -1;
     bool guardDisabledLogged = false;
     float cutoffSmooth = 0.15f;
-    std::cout << "Rendering. Ctrl+Alt+R = recenter, Ctrl+Alt+Q = quit." << std::endl;
+    std::cout << "Rendering. Ctrl+Win+R = recenter, Ctrl+Win+Q = quit." << std::endl;
 
     // The loop needs little CPU time but must wake promptly before each vertical
     // blank, even when other apps keep every core busy.
@@ -1745,15 +1746,12 @@ void run(const Options& options) {
             if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
                 const RECT glassesRect{output->desktopLeft, output->desktopTop,
                     output->desktopRight, output->desktopBottom};
-                // Never sweep into the source itself: when the glasses
-                // output IS the primary monitor and no virtuals are
-                // attached, the primary fallback makes target equal to
-                // the glasses rect and the guard would cascade-stack the
-                // entire desktop every second. Any intersection means the
-                // target is not a safe refuge; sit this out. The leftmost
-                // non-overlapping monitor wins - every output except the
-                // glasses one is a wall panel, so virtuals, primary, and
-                // secondary panels are all valid refuges.
+                // Never sweep into the source itself: if every monitor
+                // intersects the glasses rect the guard has no refuge and
+                // sits this sweep out. The leftmost non-overlapping work
+                // area wins - every output except the glasses one is a
+                // wall panel, so virtuals, primary, and secondary panels
+                // are all valid refuges.
                 SweepTargetPick pick{};
                 pick.exclude = &glassesRect;
                 EnumDisplayMonitors(nullptr, nullptr, sweepTargetProc,
@@ -2074,7 +2072,7 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
             g_recenterRequested = false;
             // The hotkeys are registered to this thread inside run() and
             // outlive the activation, but this loop never pumped messages:
-            // Ctrl+Alt+Q was dead while parked and any queued WM_HOTKEY
+            // Ctrl+Win+Q was dead while parked and any queued WM_HOTKEY
             // stale-fired on the next activation. Pump here so quit works
             // and nothing leaks into the next compositor session.
             MSG parkedMessage{};

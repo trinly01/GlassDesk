@@ -126,7 +126,7 @@ public:
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"GlassDesk");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdRecenter, L"Recenter view\tCtrl+Alt+R");
+        AppendMenuW(menu, MF_STRING, kCmdRecenter, L"Recenter view\tCtrl+Win+R");
         HMENU virtualMenu = CreatePopupMenu();
         for (uint32_t count = 0; count <= 3; ++count) {
             wchar_t label[64];
@@ -156,13 +156,13 @@ public:
             AppendMenuW(wallMenu, MF_STRING | (current ? MF_CHECKED : 0),
                 kCmdWallDistanceBase + i, distances[i].label);
         }
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(wallMenu), L"Wall size\tCtrl+Alt +/-/0");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(wallMenu), L"Wall size\tCtrl+Win +/-/0");
         AppendMenuW(menu, MF_STRING | (startWithWindows ? MF_CHECKED : 0),
             kCmdStartWithWindows, L"Start with Windows");
         AppendMenuW(menu, MF_STRING, kCmdInstallDriver,
             L"Install / repair virtual display driver...");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit GlassDesk\tCtrl+Alt+Q");
+        AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit GlassDesk\tCtrl+Win+Q");
 
         POINT cursor{};
         GetCursorPos(&cursor);
