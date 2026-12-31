@@ -1326,6 +1326,9 @@ void run(const Options& options) {
     double lastRenderSeconds = 0.0;
     double lastTopmostAssert = -1.0;
     double lastGlassesSweep = -1.0;
+    int lastGuardRelocated = -1;
+    int lastGuardBlocked = -1;
+    bool guardDisabledLogged = false;
     float cutoffSmooth = 0.15f;
     std::cout << "Rendering. Ctrl+Alt+R = recenter, Ctrl+Alt+Q = quit." << std::endl;
 
@@ -1700,8 +1703,21 @@ void run(const Options& options) {
         if (seconds - lastGlassesSweep >= 1.0) {
             lastGlassesSweep = seconds;
             if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                const RECT glassesRect{output->desktopLeft, output->desktopTop,
+                    output->desktopRight, output->desktopBottom};
+                // Never sweep into the source itself: when the glasses
+                // output IS the primary monitor and no virtuals are
+                // attached, the primary fallback makes target equal to
+                // the glasses rect and the guard would cascade-stack the
+                // entire desktop every second. Try every virtual, leftmost
+                // first, skipping any that overlaps the glasses rect - a
+                // partially overlapping leftmost virtual (mixed-DPI or
+                // clone topology) must not disable the guard forever. The
+                // primary is the last resort; bail only when nothing safe
+                // remains, and say so once rather than every second.
                 RECT targetRect{};
                 bool haveTarget = false;
+                RECT overlap{};
                 for (const std::wstring& name : virtualNames) {
                     DEVMODEW mode{};
                     mode.dmSize = sizeof(mode);
@@ -1712,6 +1728,9 @@ void run(const Options& options) {
                     const RECT rect{mode.dmPosition.x, mode.dmPosition.y,
                         mode.dmPosition.x + static_cast<int>(mode.dmPelsWidth),
                         mode.dmPosition.y + static_cast<int>(mode.dmPelsHeight)};
+                    if (IntersectRect(&overlap, &rect, &glassesRect)) {
+                        continue;
+                    }
                     if (!haveTarget || rect.left < targetRect.left) {
                         targetRect = rect;
                         haveTarget = true;
@@ -1722,30 +1741,32 @@ void run(const Options& options) {
                     primary.cbSize = sizeof(primary);
                     const HMONITOR primaryHandle =
                         MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-                    if (GetMonitorInfoW(primaryHandle, &primary)) {
+                    if (GetMonitorInfoW(primaryHandle, &primary) &&
+                        !IntersectRect(&overlap, &primary.rcMonitor, &glassesRect)) {
                         targetRect = primary.rcMonitor;
                         haveTarget = true;
                     }
                 }
                 if (haveTarget) {
-                    const RECT glassesRect{output->desktopLeft, output->desktopTop,
-                        output->desktopRight, output->desktopBottom};
-                    // Never sweep into the source itself: when the glasses
-                    // output IS the primary monitor and no virtuals are
-                    // attached, the primary fallback makes target equal to
-                    // the glasses rect and the guard would cascade-stack
-                    // the entire desktop every second. Any intersection
-                    // means the target is not a safe refuge; sit this out.
-                    RECT overlap{};
-                    if (!IntersectRect(&overlap, &targetRect, &glassesRect)) {
-                        int blocked = 0;
-                        const int relocated = relocateStrayWindows(
-                            glassesRect, targetRect, GetCurrentProcessId(), &blocked);
+                    int blocked = 0;
+                    const int relocated = relocateStrayWindows(
+                        glassesRect, targetRect, GetCurrentProcessId(), &blocked);
+                    // Counts change only when strays arrive or clear;
+                    // logging transitions keeps a permanently blocked
+                    // window from printing every second forever.
+                    if (relocated != lastGuardRelocated || blocked != lastGuardBlocked) {
+                        lastGuardRelocated = relocated;
+                        lastGuardBlocked = blocked;
                         if (relocated > 0 || blocked > 0) {
                             std::printf("glasses guard: moved %d stray windows, %d blocked "
                                         "(elevated or oversized)\n", relocated, blocked);
                         }
                     }
+                    guardDisabledLogged = false;
+                } else if (!guardDisabledLogged) {
+                    guardDisabledLogged = true;
+                    std::printf("glasses guard: idle - no monitor rect is safe to receive "
+                                "stray windows\n");
                 }
             }
         }

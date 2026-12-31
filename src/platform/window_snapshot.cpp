@@ -184,28 +184,53 @@ BOOL CALLBACK sweepWindowProc(HWND hwnd, LPARAM param) {
     if (processId == context->ownPid || isShellWindow(hwnd)) {
         return TRUE;
     }
+    // Tool windows are auxiliary UI anchored to an owner (floating
+    // palettes, helper surfaces); the capture filter skips them for the
+    // same reason - relocating one strands it detached from its context.
+    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) {
+        return TRUE;
+    }
     WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
     if (!GetWindowPlacement(hwnd, &placement)) {
         return TRUE;
     }
+    // A maximized window ignores rcNormalPosition for its live rect: the
+    // placement write alone only re-anchors where it restores, so it would
+    // stay maximized on the source and be "moved" every sweep forever.
+    // Normalize to SW_SHOWNORMAL and flag restore-to-maximized so Windows
+    // re-maximizes it onto the monitor containing the new normal rect.
+    if (placement.showCmd == SW_SHOWMAXIMIZED) {
+        placement.showCmd = SW_SHOWNORMAL;
+        placement.flags |= WPF_RESTORETOMAXIMIZED;
+    }
     // Keep the window's size and state; only its anchor moves. Strays
-    // cascade within the target so several do not stack exactly. Clamping
-    // is both-axis with an oversized-window floor: a window wider or taller
-    // than the target anchors to its top-left rather than hanging off the
-    // far edge - possibly back into the void or onto the source rect.
+    // cascade within the target so several do not stack exactly. Windows
+    // that fit are clamped inside the target; oversized ones are centered
+    // on it instead - corner-clamping would push their far edge into the
+    // void or back toward the source, a one-way rescue failure.
     const long width = placement.rcNormalPosition.right - placement.rcNormalPosition.left;
     const long height = placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
     const int cascade = context->relocated * 28;
-    const long maxLeft = context->targetRect.right - width - 8;
-    const long maxTop = context->targetRect.bottom - height - 8;
-    const long clampedLeft = std::clamp<long>(
-        context->targetRect.left + 40 + cascade,
-        context->targetRect.left,
-        std::max<long>(context->targetRect.left, maxLeft));
-    const long clampedTop = std::clamp<long>(
-        context->targetRect.top + 40 + cascade,
-        context->targetRect.top,
-        std::max<long>(context->targetRect.top, maxTop));
+    const long targetWidth = context->targetRect.right - context->targetRect.left;
+    const long targetHeight = context->targetRect.bottom - context->targetRect.top;
+    const long clampedLeft =
+        (width <= targetWidth - 16)
+            ? std::clamp<long>(
+                  context->targetRect.left + 40 + cascade,
+                  context->targetRect.left,
+                  std::max<long>(
+                      context->targetRect.left,
+                      context->targetRect.right - width - 8))
+            : context->targetRect.left + (targetWidth - width) / 2;
+    const long clampedTop =
+        (height <= targetHeight - 16)
+            ? std::clamp<long>(
+                  context->targetRect.top + 40 + cascade,
+                  context->targetRect.top,
+                  std::max<long>(
+                      context->targetRect.top,
+                      context->targetRect.bottom - height - 8))
+            : context->targetRect.top + (targetHeight - height) / 2;
     // Refuse moves that cannot clear the source: a window so large that
     // even clamped placement leaves its center on the glasses rect would
     // churn every second for no benefit - it stays put instead.
