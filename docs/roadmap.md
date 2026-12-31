@@ -66,7 +66,7 @@ Done (continued):
 
 - First-run guidance: a one-shot tray notification points at the driver install when it is missing.
 - Auto-recenter: activation adopts the current gaze, and picking the glasses up after a rest recenters on the settle - the manual hotkey is a refinement, not a requirement.
-- Wall comfort zoom: Ctrl+Win+Plus/Minus hotkeys and tray presets, persisted. A settings dialog was deliberately rejected: Windows Settings owns topology natively, the tray owns operations, and spatial comfort tuning needs live feedback, not a dialog.
+- Wall comfort zoom: Ctrl+Win+PgUp/PgDn hotkeys and tray presets, persisted. A settings dialog was deliberately rejected: Windows Settings owns topology natively, the tray owns operations, and spatial comfort tuning needs live feedback, not a dialog.
 
 Pending:
 

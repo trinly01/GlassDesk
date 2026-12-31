@@ -156,7 +156,7 @@ public:
             AppendMenuW(wallMenu, MF_STRING | (current ? MF_CHECKED : 0),
                 kCmdWallDistanceBase + i, distances[i].label);
         }
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(wallMenu), L"Wall size\tCtrl+Win +/- / Home");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(wallMenu), L"Wall size\tCtrl+Win PgUp/PgDn");
         AppendMenuW(menu, MF_STRING | (startWithWindows ? MF_CHECKED : 0),
             kCmdStartWithWindows, L"Start with Windows");
         AppendMenuW(menu, MF_STRING, kCmdInstallDriver,

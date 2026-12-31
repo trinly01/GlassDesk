@@ -105,7 +105,7 @@ void printUsage() {
         L"  Ctrl+Win+Del  quit\n"
         L"  Ctrl+Win+F9   start/stop frame recording (diagnostics)\n"
         L"  Ctrl+Win+Home reset wall size to default\n"
-        L"  Ctrl+Win +/-  wall zoom in/out\n";
+        L"  Ctrl+Win PgUp/PgDn or +/-  wall zoom in/out\n";
 }
 
 bool parseOptions(int argc, wchar_t* argv[], Options& options) {
@@ -406,8 +406,8 @@ void registerHotkeys() {
         {kRecenter, 'R'}, {kQuit, VK_DELETE}, {kRecord, VK_F9},
         // Both the row key and the numpad key for each direction: which one
         // a handheld or keyboard actually has varies.
-        {kZoomIn, VK_OEM_PLUS}, {kZoomIn, VK_ADD},
-        {kZoomOut, VK_OEM_MINUS}, {kZoomOut, VK_SUBTRACT},
+        {kZoomIn, VK_OEM_PLUS}, {kZoomIn, VK_ADD}, {kZoomIn, VK_PRIOR},
+        {kZoomOut, VK_OEM_MINUS}, {kZoomOut, VK_SUBTRACT}, {kZoomOut, VK_NEXT},
         {kWallReset, VK_HOME}};
     for (const auto& hotkey : hotkeys) {
         if (!RegisterHotKey(
