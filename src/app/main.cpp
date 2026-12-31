@@ -102,7 +102,7 @@ void printUsage() {
         L"\n"
         L"Hotkeys (work from any app):\n"
         L"  Ctrl+Win+Home recenter\n"
-        L"  Ctrl+Win+Del  quit\n"
+        L"  Ctrl+Win+Esc  quit\n"
         L"  Ctrl+Win+F9   start/stop frame recording (diagnostics)\n"
         L"  Ctrl+Win+Backspace reset wall size to default\n"
         L"  Ctrl+Win PgUp/PgDn or +/-  wall zoom in/out\n";
@@ -403,7 +403,7 @@ constexpr float kDefaultWallDistanceMeters = 2.2f;
 // Delete, End and Home carry no shell meaning.
 void registerHotkeys() {
     const struct { Hotkey id; UINT key; } hotkeys[] = {
-        {kRecenter, VK_HOME}, {kRecenter, 'R'}, {kQuit, VK_DELETE}, {kRecord, VK_F9},
+        {kRecenter, VK_HOME}, {kRecenter, 'R'}, {kQuit, VK_ESCAPE}, {kRecord, VK_F9},
         // Both the row key and the numpad key for each direction: which one
         // a handheld or keyboard actually has varies.
         {kZoomIn, VK_OEM_PLUS}, {kZoomIn, VK_ADD}, {kZoomIn, VK_PRIOR},
@@ -1380,7 +1380,7 @@ void run(const Options& options) {
     int lastGuardBlocked = -1;
     bool guardDisabledLogged = false;
     float cutoffSmooth = 0.15f;
-    std::cout << "Rendering. Ctrl+Win+Home = recenter, Ctrl+Win+Del = quit." << std::endl;
+    std::cout << "Rendering. Ctrl+Win+Home = recenter, Ctrl+Win+Esc = quit." << std::endl;
 
     // The loop needs little CPU time but must wake promptly before each vertical
     // blank, even when other apps keep every core busy.
@@ -2085,7 +2085,7 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
             g_recenterRequested = false;
             // The hotkeys are registered to this thread inside run() and
             // outlive the activation, but this loop never pumped messages:
-            // Ctrl+Win+Del was dead while parked and any queued WM_HOTKEY
+            // Ctrl+Win+Esc was dead while parked and any queued WM_HOTKEY
             // stale-fired on the next activation. Pump here so quit works
             // and nothing leaks into the next compositor session.
             MSG parkedMessage{};
