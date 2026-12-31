@@ -61,10 +61,12 @@ RestoreOutcome restoreWorkspaceSnapshot(const WorkspaceSnapshot& snapshot,
 // glasses display has no usable desktop of its own - the compositor covers
 // it completely - so anything that lands there is stranded and invisible.
 // Windows owned by ownProcessId (the compositor and its prompts) and
-// shell-owned windows (taskbar, desktop surfaces) are never moved; higher-
-// integrity windows fail silently, as with the restore pass. Returns the
-// number of windows relocated.
+// shell-owned windows (taskbar, desktop surfaces) are never moved. Windows
+// that cannot be relocated - elevated ones refusing the placement write, or
+// oversized ones whose center cannot clear the source even clamped - are
+// counted through blockedCount so the failure is visible in the log rather
+// than silently stranded. Returns the number of windows relocated.
 int relocateStrayWindows(const RECT& sourceRect, const RECT& targetRect,
-                         uint32_t ownProcessId);
+                         uint32_t ownProcessId, int* blockedCount = nullptr);
 
 } // namespace glassdesk

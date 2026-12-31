@@ -1730,10 +1730,21 @@ void run(const Options& options) {
                 if (haveTarget) {
                     const RECT glassesRect{output->desktopLeft, output->desktopTop,
                         output->desktopRight, output->desktopBottom};
-                    const int relocated =
-                        relocateStrayWindows(glassesRect, targetRect, GetCurrentProcessId());
-                    if (relocated > 0) {
-                        std::printf("glasses guard: moved %d stray windows\n", relocated);
+                    // Never sweep into the source itself: when the glasses
+                    // output IS the primary monitor and no virtuals are
+                    // attached, the primary fallback makes target equal to
+                    // the glasses rect and the guard would cascade-stack
+                    // the entire desktop every second. Any intersection
+                    // means the target is not a safe refuge; sit this out.
+                    RECT overlap{};
+                    if (!IntersectRect(&overlap, &targetRect, &glassesRect)) {
+                        int blocked = 0;
+                        const int relocated = relocateStrayWindows(
+                            glassesRect, targetRect, GetCurrentProcessId(), &blocked);
+                        if (relocated > 0 || blocked > 0) {
+                            std::printf("glasses guard: moved %d stray windows, %d blocked "
+                                        "(elevated or oversized)\n", relocated, blocked);
+                        }
                     }
                 }
             }

@@ -139,7 +139,13 @@ struct SweepContext {
     uint32_t ownPid = 0;
     POINT wsOrigin{};
     int relocated = 0;
+    int blocked = 0;
 };
+
+// Caps one sweep's relocations: a pathological display full of strays is
+// handled across successive sweeps instead of cascading windows off the
+// target entirely.
+constexpr int kMaxRelocationsPerSweep = 8;
 
 // Shell-owned top-level windows must never be moved: the taskbar on the
 // glasses display belongs to explorer, and fighting it fights the shell.
@@ -155,6 +161,9 @@ bool isShellWindow(HWND hwnd) {
 
 BOOL CALLBACK sweepWindowProc(HWND hwnd, LPARAM param) {
     auto* context = reinterpret_cast<SweepContext*>(param);
+    if (context->relocated >= kMaxRelocationsPerSweep) {
+        return FALSE;  // rest are next sweep's business; caps cascade overflow
+    }
     if (!IsWindowVisible(hwnd)) {
         return TRUE;
     }
@@ -180,19 +189,36 @@ BOOL CALLBACK sweepWindowProc(HWND hwnd, LPARAM param) {
         return TRUE;
     }
     // Keep the window's size and state; only its anchor moves. Strays
-    // cascade within the target so several do not stack exactly.
+    // cascade within the target so several do not stack exactly. Clamping
+    // is both-axis with an oversized-window floor: a window wider or taller
+    // than the target anchors to its top-left rather than hanging off the
+    // far edge - possibly back into the void or onto the source rect.
     const long width = placement.rcNormalPosition.right - placement.rcNormalPosition.left;
     const long height = placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
     const int cascade = context->relocated * 28;
-    const int newLeft = context->targetRect.left + 40 + cascade;
-    const int newTop = context->targetRect.top + 40 + cascade;
-    const int clampedLeft =
-        (newLeft + static_cast<int>(width) > context->targetRect.right - 8)
-            ? context->targetRect.right - static_cast<int>(width) - 8
-            : newLeft;
+    const long maxLeft = context->targetRect.right - width - 8;
+    const long maxTop = context->targetRect.bottom - height - 8;
+    const long clampedLeft = std::clamp<long>(
+        context->targetRect.left + 40 + cascade,
+        context->targetRect.left,
+        std::max<long>(context->targetRect.left, maxLeft));
+    const long clampedTop = std::clamp<long>(
+        context->targetRect.top + 40 + cascade,
+        context->targetRect.top,
+        std::max<long>(context->targetRect.top, maxTop));
+    // Refuse moves that cannot clear the source: a window so large that
+    // even clamped placement leaves its center on the glasses rect would
+    // churn every second for no benefit - it stays put instead.
+    const POINT newCenter{
+        static_cast<int>(clampedLeft + width / 2),
+        static_cast<int>(clampedTop + height / 2)};
+    if (PtInRect(&context->sourceRect, newCenter)) {
+        ++context->blocked;
+        return TRUE;
+    }
     const RECT targetScreen = {
-        clampedLeft, newTop,
-        clampedLeft + static_cast<int>(width), newTop + static_cast<int>(height)};
+        static_cast<int>(clampedLeft), static_cast<int>(clampedTop),
+        static_cast<int>(clampedLeft + width), static_cast<int>(clampedTop + height)};
     // Screen -> workspace conversion for the write, same as the restore.
     placement.rcNormalPosition = {
         targetScreen.left - context->wsOrigin.x,
@@ -203,6 +229,10 @@ BOOL CALLBACK sweepWindowProc(HWND hwnd, LPARAM param) {
     placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
     if (SetWindowPlacement(hwnd, &placement)) {
         ++context->relocated;
+    } else {
+        // Elevated windows silently refuse; counting them surfaces the
+        // otherwise invisible failure in the log.
+        ++context->blocked;
     }
     return TRUE;
 }
@@ -210,13 +240,16 @@ BOOL CALLBACK sweepWindowProc(HWND hwnd, LPARAM param) {
 } // namespace
 
 int relocateStrayWindows(const RECT& sourceRect, const RECT& targetRect,
-                         uint32_t ownProcessId) {
+                         uint32_t ownProcessId, int* blockedCount) {
     SweepContext context;
     context.sourceRect = sourceRect;
     context.targetRect = targetRect;
     context.ownPid = ownProcessId;
     context.wsOrigin = workspaceOrigin();
     EnumWindows(sweepWindowProc, reinterpret_cast<LPARAM>(&context));
+    if (blockedCount) {
+        *blockedCount = context.blocked;
+    }
     return context.relocated;
 }
 
