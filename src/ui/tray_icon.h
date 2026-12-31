@@ -156,13 +156,13 @@ public:
             AppendMenuW(wallMenu, MF_STRING | (current ? MF_CHECKED : 0),
                 kCmdWallDistanceBase + i, distances[i].label);
         }
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(wallMenu), L"Wall size\tCtrl+Alt +/-");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(wallMenu), L"Wall size\tCtrl+Alt +/-/0");
         AppendMenuW(menu, MF_STRING | (startWithWindows ? MF_CHECKED : 0),
             kCmdStartWithWindows, L"Start with Windows");
         AppendMenuW(menu, MF_STRING, kCmdInstallDriver,
             L"Install / repair virtual display driver...");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit GlassDesk");
+        AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit GlassDesk\tCtrl+Alt+Q");
 
         POINT cursor{};
         GetCursorPos(&cursor);
