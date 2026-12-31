@@ -133,7 +133,92 @@ int nearestSlot(const std::vector<OutputSlot>& slots, const RECT& captureRect) {
     return best;
 }
 
+struct SweepContext {
+    RECT sourceRect{};
+    RECT targetRect{};
+    uint32_t ownPid = 0;
+    POINT wsOrigin{};
+    int relocated = 0;
+};
+
+// Shell-owned top-level windows must never be moved: the taskbar on the
+// glasses display belongs to explorer, and fighting it fights the shell.
+bool isShellWindow(HWND hwnd) {
+    wchar_t className[64]{};
+    if (GetClassNameW(hwnd, className, 64) == 0) {
+        return false;
+    }
+    return wcscmp(className, L"Shell_TrayWnd") == 0 ||
+        wcscmp(className, L"Progman") == 0 ||
+        wcscmp(className, L"WorkerW") == 0;
+}
+
+BOOL CALLBACK sweepWindowProc(HWND hwnd, LPARAM param) {
+    auto* context = reinterpret_cast<SweepContext*>(param);
+    if (!IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    RECT windowRect{};
+    if (!GetWindowRect(hwnd, &windowRect)) {
+        return TRUE;
+    }
+    // Center-point test: cheap, and a window straddling the boundary is
+    // treated as belonging to whichever monitor holds its center.
+    const POINT center{
+        (windowRect.left + windowRect.right) / 2,
+        (windowRect.top + windowRect.bottom) / 2};
+    if (!PtInRect(&context->sourceRect, center)) {
+        return TRUE;
+    }
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    if (processId == context->ownPid || isShellWindow(hwnd)) {
+        return TRUE;
+    }
+    WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
+    if (!GetWindowPlacement(hwnd, &placement)) {
+        return TRUE;
+    }
+    // Keep the window's size and state; only its anchor moves. Strays
+    // cascade within the target so several do not stack exactly.
+    const long width = placement.rcNormalPosition.right - placement.rcNormalPosition.left;
+    const long height = placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
+    const int cascade = context->relocated * 28;
+    const int newLeft = context->targetRect.left + 40 + cascade;
+    const int newTop = context->targetRect.top + 40 + cascade;
+    const int clampedLeft =
+        (newLeft + static_cast<int>(width) > context->targetRect.right - 8)
+            ? context->targetRect.right - static_cast<int>(width) - 8
+            : newLeft;
+    const RECT targetScreen = {
+        clampedLeft, newTop,
+        clampedLeft + static_cast<int>(width), newTop + static_cast<int>(height)};
+    // Screen -> workspace conversion for the write, same as the restore.
+    placement.rcNormalPosition = {
+        targetScreen.left - context->wsOrigin.x,
+        targetScreen.top - context->wsOrigin.y,
+        targetScreen.right - context->wsOrigin.x,
+        targetScreen.bottom - context->wsOrigin.y,
+    };
+    placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
+    if (SetWindowPlacement(hwnd, &placement)) {
+        ++context->relocated;
+    }
+    return TRUE;
+}
+
 } // namespace
+
+int relocateStrayWindows(const RECT& sourceRect, const RECT& targetRect,
+                         uint32_t ownProcessId) {
+    SweepContext context;
+    context.sourceRect = sourceRect;
+    context.targetRect = targetRect;
+    context.ownPid = ownProcessId;
+    context.wsOrigin = workspaceOrigin();
+    EnumWindows(sweepWindowProc, reinterpret_cast<LPARAM>(&context));
+    return context.relocated;
+}
 
 WorkspaceSnapshot captureWorkspaceSnapshot(const std::vector<std::wstring>& virtualDeviceNames) {
     WorkspaceSnapshot snapshot;

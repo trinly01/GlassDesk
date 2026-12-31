@@ -1325,6 +1325,7 @@ void run(const Options& options) {
     bool poseFilterInit = false;
     double lastRenderSeconds = 0.0;
     double lastTopmostAssert = -1.0;
+    double lastGlassesSweep = -1.0;
     float cutoffSmooth = 0.15f;
     std::cout << "Rendering. Ctrl+Alt+R = recenter, Ctrl+Alt+Q = quit." << std::endl;
 
@@ -1686,6 +1687,55 @@ void run(const Options& options) {
                 // user's own rearrangement.
                 g_workspaceSnapshot.windows.clear();
                 workspaceRestorePending = false;
+            }
+        }
+        // The glasses display has no usable desktop of its own - the
+        // compositor covers it - yet Windows still places windows there:
+        // they end up stranded and invisible under the wall. Sweep strays
+        // onto the leftmost virtual monitor so the wall keeps them
+        // visible, falling back to the primary output when no virtuals
+        // are attached. A once-a-second poll with cheap center tests is
+        // the right cost: event hooks would fire for every window move
+        // system-wide. Skipped while the user is dragging anything.
+        if (seconds - lastGlassesSweep >= 1.0) {
+            lastGlassesSweep = seconds;
+            if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                RECT targetRect{};
+                bool haveTarget = false;
+                for (const std::wstring& name : virtualNames) {
+                    DEVMODEW mode{};
+                    mode.dmSize = sizeof(mode);
+                    if (!EnumDisplaySettingsExW(name.c_str(), ENUM_CURRENT_SETTINGS,
+                                                &mode, 0)) {
+                        continue;
+                    }
+                    const RECT rect{mode.dmPosition.x, mode.dmPosition.y,
+                        mode.dmPosition.x + static_cast<int>(mode.dmPelsWidth),
+                        mode.dmPosition.y + static_cast<int>(mode.dmPelsHeight)};
+                    if (!haveTarget || rect.left < targetRect.left) {
+                        targetRect = rect;
+                        haveTarget = true;
+                    }
+                }
+                if (!haveTarget) {
+                    MONITORINFO primary{};
+                    primary.cbSize = sizeof(primary);
+                    const HMONITOR primaryHandle =
+                        MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+                    if (GetMonitorInfoW(primaryHandle, &primary)) {
+                        targetRect = primary.rcMonitor;
+                        haveTarget = true;
+                    }
+                }
+                if (haveTarget) {
+                    const RECT glassesRect{output->desktopLeft, output->desktopTop,
+                        output->desktopRight, output->desktopBottom};
+                    const int relocated =
+                        relocateStrayWindows(glassesRect, targetRect, GetCurrentProcessId());
+                    if (relocated > 0) {
+                        std::printf("glasses guard: moved %d stray windows\n", relocated);
+                    }
+                }
             }
         }
         // Among topmost windows the most recent assertion wins, so a foreign

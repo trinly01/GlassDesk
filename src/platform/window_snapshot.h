@@ -56,4 +56,15 @@ struct RestoreOutcome {
 RestoreOutcome restoreWorkspaceSnapshot(const WorkspaceSnapshot& snapshot,
                                         const std::vector<std::wstring>& currentVirtualNames);
 
+// Relocates every visible top-level window sitting on the source display
+// rect onto the target monitor, preserving size and window state. The
+// glasses display has no usable desktop of its own - the compositor covers
+// it completely - so anything that lands there is stranded and invisible.
+// Windows owned by ownProcessId (the compositor and its prompts) and
+// shell-owned windows (taskbar, desktop surfaces) are never moved; higher-
+// integrity windows fail silently, as with the restore pass. Returns the
+// number of windows relocated.
+int relocateStrayWindows(const RECT& sourceRect, const RECT& targetRect,
+                         uint32_t ownProcessId);
+
 } // namespace glassdesk
