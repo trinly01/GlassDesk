@@ -4,6 +4,10 @@ GlassDesk is a native Windows spatial multi-monitor workspace for tethered AR gl
 
 It turns your real desktop — physical monitors and up to three GPU-pinned virtual monitors — into a curved wall of large readable screens anchored in space, tracked at 120 Hz with ~5 ms pose-to-photon latency. The design goal is a smooth, power-efficient productivity workspace, not a demo scene.
 
+![GlassDesk demo — rearranging displays in Windows Settings while the curved wall mirrors the topology live, captured from the glasses output](assets/glassdesk-demo.gif)
+
+*Captured directly from the glasses output: displays are rearranged in Windows Settings and the curved wall reshuffles to mirror them live — perspective shifts are the user's head movement.*
+
 ## Download
 
 Grab the latest `glassdesk.exe` from [Releases](https://github.com/trinly01/GlassDesk/releases) — a single self-contained file, no installer. Windows 10/11, XREAL Air 2 Pro verified; other XREAL models untested (reports welcome). The exe is not code-signed, so expect a one-time SmartScreen prompt.
