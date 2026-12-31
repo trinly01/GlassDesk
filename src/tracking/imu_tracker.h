@@ -46,6 +46,12 @@ public:
         if (thread_.joinable()) {
             thread_.join();
         }
+        // The smoothed velocity and acceleration estimates belong to the
+        // dead stream: carrying them into the restart would feed prediction
+        // a stale velocity for its first tens of milliseconds.
+        gyroSmooth_ = Vec3{};
+        gyroAccel_ = Vec3{};
+        gyroSmoothValid_ = false;
         stopRequested_.store(false, std::memory_order_release);
         lastError_.clear();
         state_.store(State::Starting, std::memory_order_release);

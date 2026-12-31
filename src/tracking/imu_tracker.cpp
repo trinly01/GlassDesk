@@ -134,19 +134,30 @@ void ImuTracker::threadMain() {
         bool havePrevious = false;
 
         while (!stopRequested_.load(std::memory_order_acquire)) {
-            const std::span<const uint8_t> report = channel.readReport(250);
+            std::span<const uint8_t> report = channel.readReport(250);
             if (report.empty()) {
                 readTimeouts_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
 
-            const int64_t hostTicks = qpcNow();
-
+            // Integrate this report and any backlog queued behind it in one
+            // burst, publishing only the final state. The HID driver hands
+            // out queued reports oldest-first, so after a scheduling stall
+            // the intermediate poses are already stale when read; stamping
+            // and publishing them as fresh would defeat both the render
+            // loop's freshness gate and its prediction horizon. Integration
+            // itself must still consume every report - orientation is
+            // cumulative. Once the queue is drained the newest report is at
+            // most one sample interval old, so the burst-end timestamp is
+            // honest for it.
+            OrientationSample out;
+            bool haveSample = false;
+            int drained = 0;
+            for (;;) {
             ImuSensorSample sample;
             if (!parseImuSensorReport(report, sample)) {
                 // Command acknowledgements and other traffic are expected.
-                continue;
-            }
+            } else {
             sensorPackets_.fetch_add(1, std::memory_order_relaxed);
 
             // Device timestamps are nanoseconds; validated mean delta was
@@ -221,15 +232,31 @@ void ImuTracker::threadMain() {
                 gyroSmoothValid_ = true;
             }
 
-            OrientationSample out;
-            out.qpcTicks = hostTicks;
             out.accelNorm = accel.normalized();
             out.deviceNs = sample.timestampRaw;
             out.orientation = fusion.orientation();
             out.gyroRadPerSec = gyro;
             out.gyroSmoothRadPerSec = gyroSmooth_;
             out.gyroAccelRadPerSec2 = gyroAccel_;
-            buffer_.push(out);
+            haveSample = true;
+            }
+
+            // Non-blocking drain step: an empty read costs a cancelled
+            // overlapped operation, a couple of microseconds against the
+            // millisecond sample budget. When it returns data there is a
+            // real backlog and the loop integrates it before publishing.
+            // The burst cap keeps a malfunctioning device that floods the
+            // pipe faster than real time from starving the stop flag.
+            const std::span<const uint8_t> more = channel.readReport(0);
+            if (more.empty() || ++drained >= 64) {
+                break;
+            }
+            report = more;
+            }
+            if (haveSample) {
+                out.qpcTicks = qpcNow();
+                buffer_.push(out);
+            }
         }
 
         // Reliable stop: the acknowledgement drain is time-bounded and sensor

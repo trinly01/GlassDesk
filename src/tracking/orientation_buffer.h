@@ -36,12 +36,23 @@ public:
 
     // Returns the newest sample, or false when empty.
     bool latest(OrientationSample& out) const {
-        const uint64_t published = published_.load(std::memory_order_acquire);
-        if (published == 0) {
-            return false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const uint64_t published = published_.load(std::memory_order_acquire);
+            if (published == 0) {
+                return false;
+            }
+            out = slots_[(published - 1) % slots_.size()];
+            // The copy above is not atomic, but it is provably untorn when
+            // the writer has not advanced a full ring past it: overwriting
+            // the slot being read takes 256 further pushes, a quarter of a
+            // second at stream rate. A reader descheduled that long retries
+            // once against the newest slot instead of trusting the tear.
+            const uint64_t after = published_.load(std::memory_order_acquire);
+            if (after - published < slots_.size()) {
+                return true;
+            }
         }
-        out = slots_[(published - 1) % slots_.size()];
-        return true;
+        return false;
     }
 
 private:
