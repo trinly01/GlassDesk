@@ -104,7 +104,7 @@ void printUsage() {
         L"  Ctrl+Win+R    recenter\n"
         L"  Ctrl+Win+Del  quit\n"
         L"  Ctrl+Win+F9   start/stop frame recording (diagnostics)\n"
-        L"  Ctrl+Win+Home reset wall size to default\n"
+        L"  Ctrl+Win+Backspace reset wall size to default\n"
         L"  Ctrl+Win PgUp/PgDn or +/-  wall zoom in/out\n";
 }
 
@@ -392,8 +392,8 @@ uint32_t refreshRateIfUnchanged(const DxgiOutputInfo& output, uint32_t width, ui
 
 enum Hotkey { kRecenter = 1, kQuit, kRecord, kZoomIn, kZoomOut, kWallReset };
 
-// Default eye-to-wall distance; Ctrl+Win+Home restores it. Range is
-// enforced at load below.
+// Default eye-to-wall distance; Ctrl+Win+Backspace (or Home) restores it.
+// Range is enforced at load below.
 constexpr float kDefaultWallDistanceMeters = 2.2f;
 
 // Key choices avoid documented shell reservations in the Win+Ctrl space:
@@ -408,7 +408,7 @@ void registerHotkeys() {
         // a handheld or keyboard actually has varies.
         {kZoomIn, VK_OEM_PLUS}, {kZoomIn, VK_ADD}, {kZoomIn, VK_PRIOR},
         {kZoomOut, VK_OEM_MINUS}, {kZoomOut, VK_SUBTRACT}, {kZoomOut, VK_NEXT},
-        {kWallReset, VK_HOME}};
+        {kWallReset, VK_HOME}, {kWallReset, VK_BACK}};
     for (const auto& hotkey : hotkeys) {
         if (!RegisterHotKey(
                 nullptr, hotkey.id, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, hotkey.key)) {
