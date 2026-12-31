@@ -288,12 +288,13 @@ struct CrossCaptureWorker {
 
 namespace {
 
-// Foreign copies are capped at 60 fps: the glasses present at 120 Hz, but
-// every duplication frame is a complete desktop image, so skipped frames
-// save real PCIe bandwidth and CPU instead of deferring it, and 60 Hz panel
-// content is imperceptible for desktop use. Same-adapter copies are pure
-// GPU work and stay uncapped.
-constexpr double kForeignCapIntervalMs = 1000.0 / 60.0;
+// Foreign copies are capped below the display rate: every duplication frame
+// is a complete desktop image, so skipped frames save real PCIe bandwidth
+// and CPU instead of deferring it. 90 Hz (rather than the render rate)
+// keeps the cap saving meaningful while bounding the extra content
+// staleness the throttle itself adds to ~11 ms worst case. Same-adapter
+// copies are pure GPU work and stay uncapped.
+constexpr double kForeignCapIntervalMs = 1000.0 / 90.0;
 
 void workerMain(CrossCaptureWorker* state) {
     uint64_t retryAtMs = 0;
@@ -504,6 +505,9 @@ void workerMain(CrossCaptureWorker* state) {
             targetSeq - CrossCaptureWorker::kRingSlots >
                 state->consumedAck.load(std::memory_order_acquire)) {
             state->duplication->ReleaseFrame();
+            // Re-arm the throttle: without it a stalled consumer makes the
+            // worker acquire and discard at full rate for no benefit.
+            lastCopyAt = now;
             continue;
         }
 
@@ -871,12 +875,14 @@ void DesktopDuplication::consumePublishedFrame() {
     // (~15-40 us) plus a small staging copy, while a full upload stages all
     // 8 MB through the CPU - so scattered rect sets stay per-rect well past
     // the union threshold. Only a tight cluster earns the single union box;
-    // oversized or uncertain coverage degrades to full. Periodic full
-    // uploads bound the risk of a silently dropped rect corrupting the
-    // persistent texture.
+    // oversized or uncertain coverage degrades to full. Every silent-drop
+    // vector already degrades to full on its own (overflow, overwrite, dims
+    // change, rect-query failure), so the periodic hygiene upload is only a
+    // hedge against driver-level rect lies; keep it rare, because this full
+    // upload is a multi-millisecond CPU memcpy on the render thread.
     bool fullUpload = textureRecreated || anyOverflow || dimsMismatch ||
         mergedCount == 0 || mergedCount > 32 ||
-        partialSinceFull_ >= 240 ||
+        partialSinceFull_ >= 1200 ||
         changedArea * 2 > framePixels;
     bool unionUpload = false;
     if (!fullUpload && mergedCount > 8 && unionArea * 2 <= framePixels) {
@@ -1010,8 +1016,10 @@ bool DesktopDuplication::copyFrameTexture(IDXGIResource* resource) {
         const UINT rectTotal = gotDirty + gotMove;
         if (rectTotal == 0) {
             // A presented frame with no image delta: the persistent texture
-            // is already correct, so there is nothing to copy.
-            return true;
+            // is already correct, so there is nothing to copy. Nothing
+            // copied means nothing captured - counting it would defeat the
+            // render loop's idle skip with present-only DXGI refreshes.
+            return false;
         }
         if (rectTotal > 512) {
             // A rect flood makes the merge itself the cost; go straight
