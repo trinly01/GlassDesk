@@ -23,6 +23,10 @@ struct AppSettings {
     bool driverPromptShown = false;
     // One-shot: the display-scaling readability guidance has been shown.
     bool scalingPromptShown = false;
+    // Keep virtual monitors in the desktop while the glasses are away.
+    // Off by default: invisible outputs strand windows and the cursor, so
+    // the workspace unwinds on unplug and restores on replug instead.
+    bool keepVirtualsWhenUnplugged = false;
 };
 
 inline std::wstring settingsDirectory() {
@@ -61,6 +65,8 @@ inline AppSettings loadSettings() {
             settings.driverPromptShown = value == "1";
         } else if (key == "scalingPromptShown") {
             settings.scalingPromptShown = value == "1";
+        } else if (key == "keepVirtualsUnplugged") {
+            settings.keepVirtualsWhenUnplugged = value == "1";
         }
     }
     return settings;
@@ -72,6 +78,7 @@ inline void saveSettings(const AppSettings& settings) {
     file << "wallDistance=" << settings.wallDistanceMeters << "\n";
     file << "driverPromptShown=" << (settings.driverPromptShown ? 1 : 0) << "\n";
     file << "scalingPromptShown=" << (settings.scalingPromptShown ? 1 : 0) << "\n";
+    file << "keepVirtualsUnplugged=" << (settings.keepVirtualsWhenUnplugged ? 1 : 0) << "\n";
 }
 
 // Start-with-Windows: presence of the Run key entry is the setting.

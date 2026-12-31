@@ -37,6 +37,7 @@ add_library(glassdesk-platform STATIC
     src/hid/hid_enumeration.cpp
     src/hid/xreal_device.cpp
     src/platform/dxgi_topology.cpp
+    src/platform/window_snapshot.cpp
 )
 
 target_include_directories(glassdesk-platform PUBLIC src)

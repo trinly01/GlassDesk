@@ -59,7 +59,8 @@ Concurrency reality, as built:
 
 - Detects glasses presence with a cheap win32-only check.
 - Parks at near-zero CPU while the glasses are absent; the tray stays fully alive.
-- Runs the compositor as one activation while the glasses are present; unplugging unwinds cleanly (capture, window, watcher, GlassDesk-owned virtuals) and replugging reactivates.
+- Runs the compositor as one activation while the glasses are present; unplugging unwinds cleanly (capture, window, watcher, all workspace virtuals) and replugging reactivates.
+- Virtual monitors are session-scoped: on unplug the whole workspace set leaves the desktop (no invisible outputs stranding windows or the cursor), their desktop positions and every window's placement are snapshotted during unwind, and the next activation reattaches at the recorded positions and restores surviving windows. The tray toggle "Keep attached when unplugged" opts back into persistence for docked setups.
 - Rapid repeated compositor failure gives up after three strikes; ordinary hotplug cycling is distinguished from failure.
 
 ### Render thread (inside an activation)

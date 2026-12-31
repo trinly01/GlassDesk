@@ -8,6 +8,7 @@
 #include "display/virtual_display_backend.h"
 #include "core/math3d.h"
 #include "platform/dxgi_topology.h"
+#include "platform/window_snapshot.h"
 #include "render/d3d11_backend.h"
 #include "render/scene_renderer.h"
 #include "render/wall_layout.h"
@@ -47,6 +48,10 @@ std::atomic_bool g_recenterRequested = false;
 // not one compositor activation: they survive plug/unplug cycles.
 uint32_t g_virtualCount = 0;
 int g_pendingVirtualCount = -1;
+// Window placements and virtual-output positions from the last activation
+// unwind; replayed once after the next activation reattaches the virtuals.
+// Only the render thread touches it, so no synchronization is needed.
+WorkspaceSnapshot g_workspaceSnapshot;
 std::wstring g_exePath;
 bool g_displayChanged = false;
 
@@ -604,7 +609,8 @@ LRESULT CALLBACK trayWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             // Modal blocking is fine here: this thread exists to be blocked.
             state->tray.showMenu(
                 static_cast<uint32_t>(g_virtualCount), startWithWindowsEnabled(),
-                static_cast<float>(g_wallDistanceCm.load()) / 100.0f);
+                static_cast<float>(g_wallDistanceCm.load()) / 100.0f,
+                loadSettings().keepVirtualsWhenUnplugged);
         }
         return 0;
     case kTrayStatusMessage:
@@ -626,6 +632,12 @@ LRESULT CALLBACK trayWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         case kCmdInstallDriver:
             launchDriverInstaller();
             return 0;
+        case kCmdKeepVirtuals: {
+            AppSettings settings = loadSettings();
+            settings.keepVirtualsWhenUnplugged = !settings.keepVirtualsWhenUnplugged;
+            saveSettings(settings);
+            return 0;
+        }
         default:
             if (LOWORD(wParam) >= kCmdVirtualCountBase &&
                 LOWORD(wParam) <= kCmdVirtualCountBase + 3) {
@@ -705,18 +717,50 @@ void postTrayStatus(bool connected) {
     }
 }
 
-// Detaches every GlassDesk-owned virtual display when the run ends, however
-// it ends. Windows migrates stranded windows back to the remaining displays
-// when an output leaves the desktop, so the user is never locked out.
+// Detaches every GlassDesk workspace virtual display when an activation
+// ends, however it ends - glasses disconnect or process exit alike. An
+// invisible output left behind strands windows and the cursor in space the
+// user cannot see, so the default is to unwind the whole set; the tray
+// toggle opts back into persistence for docked setups. Windows migrates
+// stranded windows back to the remaining displays when an output leaves
+// the desktop, so the user is never locked out.
 class VirtualDisplayGuard {
 public:
     ~VirtualDisplayGuard() {
+        // g_quit distinguishes process exit (always clean up - unmanaged
+        // virtuals would be true orphans) from an activation unwind, where
+        // the keep-toggle may legitimately leave the topology alone.
+        const bool keepParked = !g_quit.load() && loadSettings().keepVirtualsWhenUnplugged;
+        bool staged = false;
         for (const std::wstring& name : attached_) {
-            VirtualDisplayBackend::detach(name);
-            VirtualDisplayBackend::unmarkOwned(name);
+            if (!keepParked) {
+                staged |= VirtualDisplayBackend::stageDetach(name);
+            }
+        }
+        if (staged) {
+            VirtualDisplayBackend::applyChanges();
+        }
+        for (const std::wstring& name : attached_) {
+            if (!keepParked) {
+                VirtualDisplayBackend::unmarkOwned(name);
+            }
         }
     }
     void add(const std::wstring& name) { attached_.push_back(name); }
+    // Keeps the unwind set equal to the live attached set: displays adopted
+    // into the workspace detach with the activation just like self-attached
+    // ones, or they would linger invisibly while the glasses are away.
+    void sync(const std::vector<std::wstring>& names) {
+        attached_.erase(std::remove_if(attached_.begin(), attached_.end(),
+            [&](const std::wstring& name) {
+                return std::ranges::find(names, name) == names.end();
+            }), attached_.end());
+        for (const std::wstring& name : names) {
+            if (!owns(name)) {
+                attached_.push_back(name);
+            }
+        }
+    }
     bool owns(const std::wstring& name) const {
         return std::find(attached_.begin(), attached_.end(), name) != attached_.end();
     }
@@ -734,6 +778,31 @@ public:
 private:
     std::vector<std::wstring> attached_;
 };
+
+// Desktop rects of every output currently in the topology, physical and
+// virtual alike. Used to keep restored virtual positions from colliding
+// with displays that moved while the glasses were away.
+std::vector<RECT> attachedDesktopRects() {
+    std::vector<RECT> rects;
+    for (int index = 0; index < 64; ++index) {
+        DISPLAY_DEVICEW device{};
+        device.cb = sizeof(device);
+        if (!EnumDisplayDevicesW(nullptr, index, &device, 0)) {
+            break;
+        }
+        if ((device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) {
+            continue;
+        }
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        if (EnumDisplaySettingsExW(device.DeviceName, ENUM_CURRENT_SETTINGS, &mode, 0)) {
+            rects.push_back({mode.dmPosition.x, mode.dmPosition.y,
+                mode.dmPosition.x + static_cast<int>(mode.dmPelsWidth),
+                mode.dmPosition.y + static_cast<int>(mode.dmPelsHeight)});
+        }
+    }
+    return rects;
+}
 
 void run(const Options& options) {
     const DxgiTopology topology = enumerateDxgiTopology();
@@ -813,6 +882,15 @@ void run(const Options& options) {
     // restarting never accumulates invisible desktops.
     VirtualDisplayGuard virtualGuard;
     std::vector<std::wstring> virtualNames;
+    // Declared after the guard so it unwinds first on disconnect: captures
+    // window placements while the virtuals are still attached, before the
+    // guard detaches them and Windows reflows their windows away.
+    struct WorkspaceSnapshotOnExit {
+        const std::vector<std::wstring>& names;
+        ~WorkspaceSnapshotOnExit() {
+            g_workspaceSnapshot = captureWorkspaceSnapshot(names);
+        }
+    } snapshotOnExit{virtualNames};
 
     // Brings the attached virtual-display set to targetCount: adopts outputs
     // already in the desktop, attaches more when short, and releases owned
@@ -866,8 +944,46 @@ void run(const Options& options) {
             pendingDetach.push_back(name);
         }
 
-        // Attach or adopt until the target is met.
-        int32_t x = VirtualDisplayBackend::freeDesktopX();
+        // Attach or adopt until the target is met. New attaches prefer the
+        // desktop positions recorded at the last unplug so the topology -
+        // and therefore the wall - comes back as it was; slots now occupied
+        // by moved physical displays fall through to fresh space.
+        std::vector<RECT> occupiedRects = attachedDesktopRects();
+        std::vector<RECT> assignedRects;
+        size_t savedIndex = 0;
+        int32_t freeRight = VirtualDisplayBackend::freeDesktopX();
+        const auto rectsOverlap = [](const RECT& a, const RECT& b) {
+            return a.left < b.right && a.right > b.left &&
+                   a.top < b.bottom && a.bottom > b.top;
+        };
+        const auto nextSlot = [&]() -> std::pair<int32_t, int32_t> {
+            while (savedIndex < g_workspaceSnapshot.outputs.size()) {
+                const RECT saved = g_workspaceSnapshot.outputs[savedIndex++].desktopRect;
+                const RECT candidate{saved.left, saved.top,
+                    saved.left + 1920, saved.top + 1080};
+                const bool clash =
+                    std::ranges::any_of(occupiedRects,
+                        [&](const RECT& r) { return rectsOverlap(candidate, r); }) ||
+                    std::ranges::any_of(assignedRects,
+                        [&](const RECT& r) { return rectsOverlap(candidate, r); });
+                if (!clash) {
+                    assignedRects.push_back(candidate);
+                    return {saved.left, saved.top};
+                }
+            }
+            int32_t fx = freeRight;
+            for (;;) {
+                const RECT candidate{fx, 0, fx + 1920, 1080};
+                if (!std::ranges::any_of(assignedRects,
+                        [&](const RECT& r) { return rectsOverlap(candidate, r); })) {
+                    break;
+                }
+                fx += 1920;
+            }
+            freeRight = fx + 1920;
+            assignedRects.push_back({fx, 0, fx + 1920, 1080});
+            return {fx, 0};
+        };
         for (;;) {
             const auto outputs = VirtualDisplayBackend::enumerateOutputs();
             size_t attachedCount = pendingAttach.size();
@@ -891,16 +1007,16 @@ void run(const Options& options) {
             // 120 Hz first, 60 Hz fallback: a driver that rejects the mode
             // fails the stage outright, and silently under-delivering the
             // count is worse than a slower panel.
+            const auto [slotX, slotY] = nextSlot();
             const bool staged =
-                VirtualDisplayBackend::stageAttach(candidate->deviceName, 1920, 1080, 120, x, 0) ||
-                VirtualDisplayBackend::stageAttach(candidate->deviceName, 1920, 1080, 60, x, 0);
+                VirtualDisplayBackend::stageAttach(candidate->deviceName, 1920, 1080, 120, slotX, slotY) ||
+                VirtualDisplayBackend::stageAttach(candidate->deviceName, 1920, 1080, 60, slotX, slotY);
             if (!staged) {
                 std::wcerr << L"failed to attach " << candidate->deviceName << L"\n";
                 break;
             }
             std::wcout << L"attached virtual display " << candidate->deviceName << L"\n";
             pendingAttach.push_back(candidate->deviceName);
-            x += 1920;
         }
 
         if (!pendingDetach.empty() || !pendingAttach.empty()) {
@@ -924,6 +1040,7 @@ void run(const Options& options) {
                 virtualNames.push_back(info.deviceName);
             }
         }
+        virtualGuard.sync(virtualNames);
     };
 
     // Orphaned markers are reclaimed regardless of the configured count:
@@ -1140,6 +1257,11 @@ void run(const Options& options) {
     QueryPerformanceCounter(&start);
     double statsStart = 0.0;
     uint32_t statsFrames = 0;
+    // Replay the unplug snapshot once the desktop has settled: the delay
+    // lets Windows' own reconnect handling finish first so ours is the
+    // last writer, and gives the just-attached virtuals time to enumerate.
+    bool workspaceRestorePending = !g_workspaceSnapshot.windows.empty();
+    const double workspaceRestoreAtSeconds = 1.5;
 
     FrameRecorder recorder;
     if (options.record) {
@@ -1502,6 +1624,13 @@ void run(const Options& options) {
             // so idle detection re-engages within about a second; real
             // motion rebuilds it within milliseconds once samples return.
             motionEma *= 0.98f;
+        }
+        if (workspaceRestorePending && seconds >= workspaceRestoreAtSeconds) {
+            const RestoreOutcome outcome =
+                restoreWorkspaceSnapshot(g_workspaceSnapshot, virtualNames);
+            std::printf("workspace restore: %d windows restored, %d skipped\n",
+                outcome.restored, outcome.skipped);
+            workspaceRestorePending = false;
         }
         // Among topmost windows the most recent assertion wins, so a foreign
         // overlay (Snipping Tool's frozen capture image is the common one)

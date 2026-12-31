@@ -22,6 +22,7 @@ inline constexpr uint32_t kCmdVirtualCountBase = 1010; // +count (0..3)
 inline constexpr uint32_t kCmdStartWithWindows = 1020;
 inline constexpr uint32_t kCmdInstallDriver = 1030;
 inline constexpr uint32_t kCmdWallDistanceBase = 1040; // +0 near, +1 default, +2 far
+inline constexpr uint32_t kCmdKeepVirtuals = 1050;
 
 // Private window message for tray mouse events.
 inline constexpr UINT kTrayMessage = WM_APP + 1;
@@ -119,7 +120,9 @@ public:
     // Builds and shows the context menu at the cursor. Must be called in
     // response to the tray right-click event on the window's thread.
     // virtualCount: checked radio entry. startWithWindows: checked toggle.
-    void showMenu(uint32_t virtualCount, bool startWithWindows, float wallDistanceMeters) {
+    // keepVirtualsWhenUnplugged: checked toggle inside the virtual submenu.
+    void showMenu(uint32_t virtualCount, bool startWithWindows, float wallDistanceMeters,
+                  bool keepVirtualsWhenUnplugged) {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"GlassDesk");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -135,6 +138,9 @@ public:
             AppendMenuW(virtualMenu, MF_STRING | (count == virtualCount ? MF_CHECKED : 0),
                 kCmdVirtualCountBase + count, label);
         }
+        AppendMenuW(virtualMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(virtualMenu, MF_STRING | (keepVirtualsWhenUnplugged ? MF_CHECKED : 0),
+            kCmdKeepVirtuals, L"Keep attached when unplugged");
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(virtualMenu), L"Virtual monitors");
         HMENU wallMenu = CreatePopupMenu();
         const struct {

@@ -16,7 +16,7 @@ Grab the latest `glassdesk.exe` from [Releases](https://github.com/trinly01/Glas
 
 Working product, daily-driveable on the target machine (ONEXPLAYER X1 Pro, AMD 890M + RTX 5060 Ti eGPU):
 
-- **Plug-and-play**: the tray app runs in the background; the workspace appears in the glasses when you plug them in and parks cleanly when you unplug.
+- **Plug-and-play**: the tray app runs in the background; the workspace appears in the glasses when you plug them in and parks cleanly when you unplug. Virtual monitors are session-scoped — they leave the desktop while the glasses are away (nothing invisible strands windows), and replugging restores the count, positions, and window layout.
 - **Topology-faithful wall**: every attached output except the glasses themselves is captured and arranged to mirror the Windows display layout — primary monitor dead-center, others where they actually are, including vertical offsets.
 - **Live everything**: rearrange displays in Settings, change resolutions, or adjust the virtual monitor count from the tray, and the wall reshuffles within a second.
 - **Virtual monitors**: up to three, pinned to the iGPU, attached/detached live, owned-and-cleaned-up so you are never stranded with invisible windows.
