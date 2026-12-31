@@ -73,12 +73,21 @@ inline AppSettings loadSettings() {
 }
 
 inline void saveSettings(const AppSettings& settings) {
-    std::ofstream file(settingsPath(), std::ios::trunc);
-    file << "virtualCount=" << settings.virtualCount << "\n";
-    file << "wallDistance=" << settings.wallDistanceMeters << "\n";
-    file << "driverPromptShown=" << (settings.driverPromptShown ? 1 : 0) << "\n";
-    file << "scalingPromptShown=" << (settings.scalingPromptShown ? 1 : 0) << "\n";
-    file << "keepVirtualsUnplugged=" << (settings.keepVirtualsWhenUnplugged ? 1 : 0) << "\n";
+    // Written from the tray thread while the render thread may be reading
+    // (the unplug-time guard reads this file): a truncated in-place write
+    // can be observed half-written. Write a sibling temp file and rename
+    // over the original; same-volume renames are atomic on Windows.
+    const std::wstring path = settingsPath();
+    const std::wstring tempPath = path + L".tmp";
+    {
+        std::ofstream file(tempPath, std::ios::trunc);
+        file << "virtualCount=" << settings.virtualCount << "\n";
+        file << "wallDistance=" << settings.wallDistanceMeters << "\n";
+        file << "driverPromptShown=" << (settings.driverPromptShown ? 1 : 0) << "\n";
+        file << "scalingPromptShown=" << (settings.scalingPromptShown ? 1 : 0) << "\n";
+        file << "keepVirtualsUnplugged=" << (settings.keepVirtualsWhenUnplugged ? 1 : 0) << "\n";
+    }
+    MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 
 // Start-with-Windows: presence of the Run key entry is the setting.

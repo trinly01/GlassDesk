@@ -42,18 +42,18 @@ using namespace glassdesk;
 std::atomic_bool g_quit = false;
 std::atomic_bool g_topologyChanged = false;
 std::atomic_bool g_recenterRequested = false;
-// Tray interaction state. Plain values: the tray callback, the menu
-// commands and the render loop all run on the same thread.
+// Tray interaction state. The tray runs on its own thread while the shell
+// and render loops read these, so the shared values are atomics.
 // The tray object and the live virtual count belong to the shell loop,
 // not one compositor activation: they survive plug/unplug cycles.
-uint32_t g_virtualCount = 0;
-int g_pendingVirtualCount = -1;
+std::atomic_uint32_t g_virtualCount = 0;
+std::atomic_int g_pendingVirtualCount = -1;
 // Window placements and virtual-output positions from the last activation
 // unwind; replayed once after the next activation reattaches the virtuals.
 // Only the render thread touches it, so no synchronization is needed.
 WorkspaceSnapshot g_workspaceSnapshot;
 std::wstring g_exePath;
-bool g_displayChanged = false;
+std::atomic_bool g_displayChanged = false;
 
 // The IMU stream is a device state change that must be reliably stopped even
 // when the console window is closed or the user presses Ctrl+C.
@@ -727,23 +727,29 @@ void postTrayStatus(bool connected) {
 class VirtualDisplayGuard {
 public:
     ~VirtualDisplayGuard() {
-        // g_quit distinguishes process exit (always clean up - unmanaged
-        // virtuals would be true orphans) from an activation unwind, where
-        // the keep-toggle may legitimately leave the topology alone.
-        const bool keepParked = !g_quit.load() && loadSettings().keepVirtualsWhenUnplugged;
-        bool staged = false;
-        for (const std::wstring& name : attached_) {
-            if (!keepParked) {
-                staged |= VirtualDisplayBackend::stageDetach(name);
+        // Destructors run during exception unwinding, so nothing here may
+        // throw: a terminate mid-cleanup is worse than a partial detach,
+        // which the next launch repairs through adoption or orphan cleanup.
+        try {
+            // g_quit distinguishes process exit (always clean up - unmanaged
+            // virtuals would be true orphans) from an activation unwind, where
+            // the keep-toggle may legitimately leave the topology alone.
+            const bool keepParked = !g_quit.load() && loadSettings().keepVirtualsWhenUnplugged;
+            bool staged = false;
+            for (const std::wstring& name : attached_) {
+                if (!keepParked) {
+                    staged |= VirtualDisplayBackend::stageDetach(name);
+                }
             }
-        }
-        if (staged) {
-            VirtualDisplayBackend::applyChanges();
-        }
-        for (const std::wstring& name : attached_) {
-            if (!keepParked) {
-                VirtualDisplayBackend::unmarkOwned(name);
+            if (staged) {
+                VirtualDisplayBackend::applyChanges();
             }
+            for (const std::wstring& name : attached_) {
+                if (!keepParked) {
+                    VirtualDisplayBackend::unmarkOwned(name);
+                }
+            }
+        } catch (...) {
         }
     }
     void add(const std::wstring& name) { attached_.push_back(name); }
@@ -888,7 +894,28 @@ void run(const Options& options) {
     struct WorkspaceSnapshotOnExit {
         const std::vector<std::wstring>& names;
         ~WorkspaceSnapshotOnExit() {
-            g_workspaceSnapshot = captureWorkspaceSnapshot(names);
+            try {
+                // Keep mode detaches nothing, so nothing reflows: capturing
+                // frozen positions would only fuel a restore fighting the
+                // user's own rearrangement. Skip the lifecycle entirely.
+                if (!g_quit.load() && loadSettings().keepVirtualsWhenUnplugged) {
+                    return;
+                }
+                WorkspaceSnapshot fresh = captureWorkspaceSnapshot(names);
+                // The snapshot is a single-use restore token for the most
+                // recent unplug. An empty capture means the previous restore
+                // never fired - the windows never came back, as in rapid
+                // re-unplug chains - so the unrestored token must survive
+                // rather than be erased by reflow noise. Output positions
+                // still refresh either way: they are topology truth, not
+                // per-window intent.
+                if (!fresh.windows.empty()) {
+                    g_workspaceSnapshot = fresh;
+                } else if (!fresh.outputs.empty()) {
+                    g_workspaceSnapshot.outputs = fresh.outputs;
+                }
+            } catch (...) {
+            }
         }
     } snapshotOnExit{virtualNames};
 
@@ -1261,7 +1288,9 @@ void run(const Options& options) {
     // lets Windows' own reconnect handling finish first so ours is the
     // last writer, and gives the just-attached virtuals time to enumerate.
     bool workspaceRestorePending = !g_workspaceSnapshot.windows.empty();
-    const double workspaceRestoreAtSeconds = 1.5;
+    // Mutable: an active left-button drag defers the restore rather than
+    // teleporting the window out from under the cursor.
+    double workspaceRestoreAtSeconds = 1.5;
 
     FrameRecorder recorder;
     if (options.record) {
@@ -1626,11 +1655,22 @@ void run(const Options& options) {
             motionEma *= 0.98f;
         }
         if (workspaceRestorePending && seconds >= workspaceRestoreAtSeconds) {
-            const RestoreOutcome outcome =
-                restoreWorkspaceSnapshot(g_workspaceSnapshot, virtualNames);
-            std::printf("workspace restore: %d windows restored, %d skipped\n",
-                outcome.restored, outcome.skipped);
-            workspaceRestorePending = false;
+            // A window mid-drag must not be teleported from under the
+            // cursor; defer until the button is released.
+            if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+                workspaceRestoreAtSeconds = seconds + 0.5;
+            } else {
+                const RestoreOutcome outcome =
+                    restoreWorkspaceSnapshot(g_workspaceSnapshot, virtualNames);
+                std::printf("workspace restore: %d windows restored, %d skipped\n",
+                    outcome.restored, outcome.skipped);
+                // Consume once: the token is spent whether every window
+                // restored or half skipped. Positions are current truth now,
+                // and a stale replay on a later activation would fight the
+                // user's own rearrangement.
+                g_workspaceSnapshot.windows.clear();
+                workspaceRestorePending = false;
+            }
         }
         // Among topmost windows the most recent assertion wins, so a foreign
         // overlay (Snipping Tool's frozen capture image is the common one)
