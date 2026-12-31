@@ -76,9 +76,14 @@ inline void saveSettings(const AppSettings& settings) {
     // Written from the tray thread while the render thread may be reading
     // (the unplug-time guard reads this file): a truncated in-place write
     // can be observed half-written. Write a sibling temp file and rename
-    // over the original; same-volume renames are atomic on Windows.
+    // over the original; same-volume renames are atomic on Windows. The
+    // temp name carries the thread id because two writers (tray commands
+    // and render-loop saves) must never interleave into one temp file,
+    // and the rename only happens once the write is verified complete.
     const std::wstring path = settingsPath();
-    const std::wstring tempPath = path + L".tmp";
+    const std::wstring tempPath =
+        path + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+    bool written = false;
     {
         std::ofstream file(tempPath, std::ios::trunc);
         file << "virtualCount=" << settings.virtualCount << "\n";
@@ -86,8 +91,14 @@ inline void saveSettings(const AppSettings& settings) {
         file << "driverPromptShown=" << (settings.driverPromptShown ? 1 : 0) << "\n";
         file << "scalingPromptShown=" << (settings.scalingPromptShown ? 1 : 0) << "\n";
         file << "keepVirtualsUnplugged=" << (settings.keepVirtualsWhenUnplugged ? 1 : 0) << "\n";
+        file.flush();
+        written = file.good();
     }
-    MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (written) {
+        MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    } else {
+        DeleteFileW(tempPath.c_str());
+    }
 }
 
 // Start-with-Windows: presence of the Run key entry is the setting.

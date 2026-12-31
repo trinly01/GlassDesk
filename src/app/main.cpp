@@ -741,11 +741,12 @@ public:
                     staged |= VirtualDisplayBackend::stageDetach(name);
                 }
             }
-            if (staged) {
-                VirtualDisplayBackend::applyChanges();
-            }
+            // Unmarking is only safe once the detach actually committed:
+            // a failed apply leaves the display attached, and dropping its
+            // marker would hide it from every future orphan sweep.
+            const bool committed = staged ? VirtualDisplayBackend::applyChanges() : true;
             for (const std::wstring& name : attached_) {
-                if (!keepParked) {
+                if (!keepParked && committed) {
                     VirtualDisplayBackend::unmarkOwned(name);
                 }
             }
@@ -1055,6 +1056,14 @@ void run(const Options& options) {
                     VirtualDisplayBackend::markOwned(name);
                     virtualGuard.add(name);
                 }
+                // A mid-scope detach (count reduction) reflows windows with
+                // no snapshot capture behind it. Drop the window token so a
+                // stale pre-reduction layout cannot survive to a later
+                // unplug and teleport windows onto the wrong virtuals;
+                // output positions stay - they are still topology truth.
+                if (!pendingDetach.empty()) {
+                    g_workspaceSnapshot.windows.clear();
+                }
             } else {
                 std::cerr << "virtual display reconfiguration failed to apply\n";
             }
@@ -1066,6 +1075,13 @@ void run(const Options& options) {
             if (info.attachedToDesktop) {
                 virtualNames.push_back(info.deviceName);
             }
+        }
+        // Adopted outputs need the same ownership marker as self-attached
+        // ones: unmarked, a crash would leave them invisible to the orphan
+        // sweep at next launch and they would persist as phantom monitors.
+        // markOwned dedupes, so calling it on every reconcile is safe.
+        for (const std::wstring& name : virtualNames) {
+            VirtualDisplayBackend::markOwned(name);
         }
         virtualGuard.sync(virtualNames);
     };
@@ -1082,11 +1098,12 @@ void run(const Options& options) {
             std::wcerr << L"releasing orphaned virtual display " << orphan << L"\n";
             stagedAny |= VirtualDisplayBackend::stageDetach(orphan);
         }
-        if (stagedAny) {
-            VirtualDisplayBackend::applyChanges();
-        }
-        for (const std::wstring& orphan : orphans) {
-            VirtualDisplayBackend::unmarkOwned(orphan);
+        // Markers are only dropped once the detach commits: an unapplied
+        // orphan stays tracked and gets retried on the next launch.
+        if (!stagedAny || VirtualDisplayBackend::applyChanges()) {
+            for (const std::wstring& orphan : orphans) {
+                VirtualDisplayBackend::unmarkOwned(orphan);
+            }
         }
     }
 
@@ -1409,8 +1426,7 @@ void run(const Options& options) {
             }
             DispatchMessageW(&message);
         }
-        if (g_displayChanged) {
-            g_displayChanged = false;
+        if (g_displayChanged.exchange(false)) {
             const uint32_t currentRefreshHz = refreshRateIfUnchanged(*output, width, height);
             if (currentRefreshHz == 0) {
                 // The window would otherwise cover another monitor.
@@ -1468,14 +1484,14 @@ void run(const Options& options) {
         }
         // Tray commands arrive as cheap flag handoffs; the menu itself is
         // the tray thread's business and never blocks this loop.
-        if (g_pendingWallDistanceCm >= 0) {
-            const float meters = static_cast<float>(g_pendingWallDistanceCm) / 100.0f;
-            g_pendingWallDistanceCm = -1;
+        const int pendingWallDistance = g_pendingWallDistanceCm.exchange(-1);
+        if (pendingWallDistance >= 0) {
+            const float meters = static_cast<float>(pendingWallDistance) / 100.0f;
             applyWallDistance(meters);
         }
-        if (g_pendingVirtualCount >= 0) {
-            const uint32_t targetCount = static_cast<uint32_t>(g_pendingVirtualCount);
-            g_pendingVirtualCount = -1;
+        const int pendingCount = g_pendingVirtualCount.exchange(-1);
+        if (pendingCount >= 0) {
+            const uint32_t targetCount = static_cast<uint32_t>(pendingCount);
             if (targetCount != g_virtualCount) {
                 g_virtualCount = targetCount;
                 AppSettings settings = loadSettings();
@@ -1886,8 +1902,56 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
             }
         }
     } trayJoiner{trayThread};
+    // VirtualDisplayGuard only lives inside an active run(): quitting from
+    // the parked state - or any exit that skips run() - would leave
+    // still-attached workspace virtuals behind as true orphans, the same
+    // invisible-monitor leak the guard exists to prevent. Sweep whatever
+    // remains attached on every exit path; when an activation unwound
+    // normally this finds nothing and costs one enumeration.
+    struct VirtualSweepOnExit {
+        ~VirtualSweepOnExit() {
+            try {
+                std::vector<std::wstring> attachedNames;
+                for (const VirtualOutputInfo& info : VirtualDisplayBackend::enumerateOutputs()) {
+                    if (info.attachedToDesktop) {
+                        attachedNames.push_back(info.deviceName);
+                        VirtualDisplayBackend::stageDetach(info.deviceName);
+                    }
+                }
+                if (attachedNames.empty() || !VirtualDisplayBackend::applyChanges()) {
+                    return;
+                }
+                for (const std::wstring& name : attachedNames) {
+                    VirtualDisplayBackend::unmarkOwned(name);
+                }
+            } catch (...) {
+            }
+        }
+    } virtualSweep;
     g_virtualCount = options.virtualCount;
     bool trayShowsConnected = false;
+
+    // Orphaned markers are reclaimed at startup, not on activation: a
+    // relaunched-but-parked GlassDesk must still repair crash leftovers,
+    // or leaked virtuals would persist as phantom monitors until the
+    // glasses are next plugged in. Detaches are staged and applied once -
+    // orphans arrive in bursts after a crash, and each unbatched apply is
+    // a full desktop re-layout.
+    {
+        const auto orphans = VirtualDisplayBackend::orphanedOutputs();
+        bool stagedAny = false;
+        for (const std::wstring& orphan : orphans) {
+            std::wcerr << L"releasing orphaned virtual display " << orphan << L"\n";
+            stagedAny |= VirtualDisplayBackend::stageDetach(orphan);
+        }
+        // Markers are only dropped once the detach commits: an unapplied
+        // orphan stays tracked and gets retried on the next launch.
+        if (!stagedAny || VirtualDisplayBackend::applyChanges()) {
+            for (const std::wstring& orphan : orphans) {
+                VirtualDisplayBackend::unmarkOwned(orphan);
+            }
+        }
+    }
 
     std::printf("GlassDesk shell running. Tray icon active; plug in the glasses to start.\n");
 
@@ -1905,15 +1969,28 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
             // Parked: near-zero cost. Count changes persist and apply at the
             // next activation; recenter is meaningless without a wall. The
             // tray thread handles menus entirely on its own.
-            if (g_pendingVirtualCount >= 0) {
-                const uint32_t targetCount = static_cast<uint32_t>(g_pendingVirtualCount);
-                g_pendingVirtualCount = -1;
+            const int pendingCount = g_pendingVirtualCount.exchange(-1);
+            if (pendingCount >= 0) {
+                const uint32_t targetCount = static_cast<uint32_t>(pendingCount);
                 g_virtualCount = targetCount;
                 AppSettings settings = loadSettings();
                 settings.virtualCount = targetCount;
                 saveSettings(settings);
             }
             g_recenterRequested = false;
+            // The hotkeys are registered to this thread inside run() and
+            // outlive the activation, but this loop never pumped messages:
+            // Ctrl+Alt+Q was dead while parked and any queued WM_HOTKEY
+            // stale-fired on the next activation. Pump here so quit works
+            // and nothing leaks into the next compositor session.
+            MSG parkedMessage{};
+            while (PeekMessageW(&parkedMessage, nullptr, 0, 0, PM_REMOVE)) {
+                if (parkedMessage.message == WM_HOTKEY &&
+                    parkedMessage.wParam == kQuit) {
+                    g_quit = true;
+                }
+                DispatchMessageW(&parkedMessage);
+            }
             Sleep(150);
             continue;
         }
