@@ -126,7 +126,7 @@ public:
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"GlassDesk");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdRecenter, L"Recenter view\tCtrl+Win+R");
+        AppendMenuW(menu, MF_STRING, kCmdRecenter, L"Recenter view\tCtrl+Win+Home");
         HMENU virtualMenu = CreatePopupMenu();
         for (uint32_t count = 0; count <= 3; ++count) {
             wchar_t label[64];

@@ -31,7 +31,7 @@ One-time setup per machine: right-click the tray icon → **Install / repair vir
 
 Tray menu:
 
-- **Recenter view** (also Ctrl+Win+R) — re-anchor the wall to where you are looking. Rarely needed: activation adopts your gaze automatically, and picking the glasses up after they rest for a while recenters on the settle.
+- **Recenter view** (also Ctrl+Win+Home) — re-anchor the wall to where you are looking. Rarely needed: activation adopts your gaze automatically, and picking the glasses up after they rest for a while recenters on the settle.
 - **Virtual monitors 0–3** — live attach/detach; persisted across restarts.
 - **Wall size** — near/default/far presets for panel scale; fine-grained zoom is Ctrl+Win+PgUp/PgDn (or Plus/Minus) with instant feedback.
 - **Start with Windows** — per-user autostart toggle.

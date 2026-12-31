@@ -18,7 +18,7 @@ Validated on the target Air 2 Pro: HID enumeration, read-only MCU queries, adapt
 
 - Dedicated IMU thread, ~1000 Hz sustained.
 - Madgwick-style gyro+accel fusion with adaptive stationary bias estimation.
-- Recenter hotkey (Ctrl+Win+R) that absorbs constant sensor-frame error.
+- Recenter hotkey (Ctrl+Win+Home) that absorbs constant sensor-frame error.
 - Orientation ring buffer, late-latch at frame-slot time, short-horizon prediction.
 - Adaptive low-pass pose filter (1€-style on SO(3)): heavy smoothing while still, nearly unfiltered in motion.
 

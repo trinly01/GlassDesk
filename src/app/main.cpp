@@ -101,7 +101,7 @@ void printUsage() {
         L"  --help                  show this help\n"
         L"\n"
         L"Hotkeys (work from any app):\n"
-        L"  Ctrl+Win+R    recenter\n"
+        L"  Ctrl+Win+Home recenter\n"
         L"  Ctrl+Win+Del  quit\n"
         L"  Ctrl+Win+F9   start/stop frame recording (diagnostics)\n"
         L"  Ctrl+Win+Backspace reset wall size to default\n"
@@ -392,8 +392,8 @@ uint32_t refreshRateIfUnchanged(const DxgiOutputInfo& output, uint32_t width, ui
 
 enum Hotkey { kRecenter = 1, kQuit, kRecord, kZoomIn, kZoomOut, kWallReset };
 
-// Default eye-to-wall distance; Ctrl+Win+Backspace (or Home) restores it.
-// Range is enforced at load below.
+// Default eye-to-wall distance; Ctrl+Win+Backspace restores it. Range is
+// enforced at load below.
 constexpr float kDefaultWallDistanceMeters = 2.2f;
 
 // Key choices avoid documented shell reservations in the Win+Ctrl space:
@@ -403,12 +403,12 @@ constexpr float kDefaultWallDistanceMeters = 2.2f;
 // Delete, End and Home carry no shell meaning.
 void registerHotkeys() {
     const struct { Hotkey id; UINT key; } hotkeys[] = {
-        {kRecenter, 'R'}, {kQuit, VK_DELETE}, {kRecord, VK_F9},
+        {kRecenter, VK_HOME}, {kRecenter, 'R'}, {kQuit, VK_DELETE}, {kRecord, VK_F9},
         // Both the row key and the numpad key for each direction: which one
         // a handheld or keyboard actually has varies.
         {kZoomIn, VK_OEM_PLUS}, {kZoomIn, VK_ADD}, {kZoomIn, VK_PRIOR},
         {kZoomOut, VK_OEM_MINUS}, {kZoomOut, VK_SUBTRACT}, {kZoomOut, VK_NEXT},
-        {kWallReset, VK_HOME}, {kWallReset, VK_BACK}};
+        {kWallReset, VK_BACK}};
     for (const auto& hotkey : hotkeys) {
         if (!RegisterHotKey(
                 nullptr, hotkey.id, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, hotkey.key)) {
@@ -1380,7 +1380,7 @@ void run(const Options& options) {
     int lastGuardBlocked = -1;
     bool guardDisabledLogged = false;
     float cutoffSmooth = 0.15f;
-    std::cout << "Rendering. Ctrl+Win+R = recenter, Ctrl+Win+Del = quit." << std::endl;
+    std::cout << "Rendering. Ctrl+Win+Home = recenter, Ctrl+Win+Del = quit." << std::endl;
 
     // The loop needs little CPU time but must wake promptly before each vertical
     // blank, even when other apps keep every core busy.
