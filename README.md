@@ -1,8 +1,12 @@
 # GlassDesk
 
-GlassDesk is a native Windows spatial multi-monitor workspace for tethered AR glasses, optimized for the XREAL Air 2 Pro on Windows 11.
+GlassDesk is a native Windows spatial multi-monitor workspace for tethered AR glasses, optimized for the XREAL Air 2 Pro on Windows 11. If you were waiting for **Nebula for Windows** — the beta that never shipped, in a product line XREAL no longer maintains — GlassDesk is the open-source alternative, except it renders the desktop you already have instead of a separate app launcher.
 
 It turns your real desktop — physical monitors and up to three GPU-pinned virtual monitors — into a curved wall of large readable screens anchored in space, tracked at 120 Hz with ~5 ms pose-to-photon latency. The design goal is a smooth, power-efficient productivity workspace, not a demo scene.
+
+## Download
+
+Grab the latest `glassdesk.exe` from [Releases](https://github.com/trinly01/GlassDesk/releases) — a single self-contained file, no installer. Windows 10/11, XREAL Air 2 Pro verified; other XREAL models untested (reports welcome). The exe is not code-signed, so expect a one-time SmartScreen prompt.
 
 ## Status
 
