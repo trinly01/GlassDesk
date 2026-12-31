@@ -18,7 +18,7 @@ Validated on the target Air 2 Pro: HID enumeration, read-only MCU queries, adapt
 
 - Dedicated IMU thread, ~1000 Hz sustained.
 - Madgwick-style gyro+accel fusion with adaptive stationary bias estimation.
-- Recenter hotkey (Ctrl+Alt+R) that absorbs constant sensor-frame error.
+- Recenter hotkey (Ctrl+Win+R) that absorbs constant sensor-frame error.
 - Orientation ring buffer, late-latch at frame-slot time, short-horizon prediction.
 - Adaptive low-pass pose filter (1€-style on SO(3)): heavy smoothing while still, nearly unfiltered in motion.
 
@@ -66,7 +66,7 @@ Done (continued):
 
 - First-run guidance: a one-shot tray notification points at the driver install when it is missing.
 - Auto-recenter: activation adopts the current gaze, and picking the glasses up after a rest recenters on the settle - the manual hotkey is a refinement, not a requirement.
-- Wall comfort zoom: Ctrl+Alt+Plus/Minus hotkeys and tray presets, persisted. A settings dialog was deliberately rejected: Windows Settings owns topology natively, the tray owns operations, and spatial comfort tuning needs live feedback, not a dialog.
+- Wall comfort zoom: Ctrl+Win+Plus/Minus hotkeys and tray presets, persisted. A settings dialog was deliberately rejected: Windows Settings owns topology natively, the tray owns operations, and spatial comfort tuning needs live feedback, not a dialog.
 
 Pending:
 

@@ -102,9 +102,9 @@ void printUsage() {
         L"\n"
         L"Hotkeys (work from any app):\n"
         L"  Ctrl+Win+R    recenter\n"
-        L"  Ctrl+Win+Q    quit\n"
+        L"  Ctrl+Win+End  quit\n"
         L"  Ctrl+Win+F9   start/stop frame recording (diagnostics)\n"
-        L"  Ctrl+Win+0    reset wall size to default\n"
+        L"  Ctrl+Win+Home reset wall size to default\n"
         L"  Ctrl+Win +/-  wall zoom in/out\n";
 }
 
@@ -285,12 +285,10 @@ BOOL CALLBACK foreignTopmostProc(HWND candidate, LPARAM param) {
     return TRUE;
 }
 
-// Picks the leftmost monitor rect that does not intersect the glasses
-// display - the sweep's refuge target. Every attached output is a wall
-// panel except the glasses one, so virtuals, the primary, and secondary
-// physical monitors are all equally valid; enumerating monitors directly
-// covers topologies the virtualNames list cannot (no virtuals attached,
-// stale names mid-reconcile, secondary panels).
+// Picks the largest work area that does not intersect the glasses
+// Ties break leftmost. Every output except the glasses one is a wall
+// panel, so virtuals, the primary, and secondary physical monitors are
+// all equally valid refuges.
 struct SweepTargetPick {
     RECT best{};
     bool have = false;
@@ -305,10 +303,20 @@ BOOL CALLBACK sweepTargetProc(HMONITOR monitor, HDC, LPRECT, LPARAM param) {
         return TRUE;
     }
     RECT overlap{};
-    if (IntersectRect(&overlap, &info.rcWork, pick->exclude)) {
+    // Exclusion tests the full monitor rect: a taskbar strip overlapping
+    // the glasses edge must not make a monitor eligible, but placement
+    // uses the work area so rescued windows stay clear of taskbars.
+    // Largest area wins - wide strays centered on narrow portrait refuges
+    // spill back over the glasses edge; ties break leftmost.
+    if (IntersectRect(&overlap, &info.rcMonitor, pick->exclude)) {
         return TRUE;
     }
-    if (!pick->have || info.rcWork.left < pick->best.left) {
+    const long area = static_cast<long>(info.rcWork.right - info.rcWork.left) *
+        (info.rcWork.bottom - info.rcWork.top);
+    const long bestArea = static_cast<long>(pick->best.right - pick->best.left) *
+        (pick->best.bottom - pick->best.top);
+    if (!pick->have || area > bestArea ||
+        (area == bestArea && info.rcWork.left < pick->best.left)) {
         pick->best = info.rcWork;
         pick->have = true;
     }
@@ -384,18 +392,22 @@ uint32_t refreshRateIfUnchanged(const DxgiOutputInfo& output, uint32_t width, ui
 
 enum Hotkey { kRecenter = 1, kQuit, kRecord, kZoomIn, kZoomOut, kWallReset };
 
-// Default eye-to-wall distance; Ctrl+Win+0 restores it, matching the
-// Ctrl+0 "reset zoom" convention. Range is enforced at load below.
+// Default eye-to-wall distance; Ctrl+Win+Home restores it. Range is
+// enforced at load below.
 constexpr float kDefaultWallDistanceMeters = 2.2f;
 
+// Key choices avoid documented shell reservations in the Win+Ctrl space:
+// Ctrl+Win+Q is Quick Assist, Ctrl+Win+digit switches taskbar-pinned apps,
+// and Ctrl+Win+arrows/D/F4 handle virtual desktops. End and Home carry no
+// shell meaning and read naturally as "end session" and "home position".
 void registerHotkeys() {
     const struct { Hotkey id; UINT key; } hotkeys[] = {
-        {kRecenter, 'R'}, {kQuit, 'Q'}, {kRecord, VK_F9},
+        {kRecenter, 'R'}, {kQuit, VK_END}, {kRecord, VK_F9},
         // Both the row key and the numpad key for each direction: which one
         // a handheld or keyboard actually has varies.
         {kZoomIn, VK_OEM_PLUS}, {kZoomIn, VK_ADD},
         {kZoomOut, VK_OEM_MINUS}, {kZoomOut, VK_SUBTRACT},
-        {kWallReset, '0'}, {kWallReset, VK_NUMPAD0}};
+        {kWallReset, VK_HOME}};
     for (const auto& hotkey : hotkeys) {
         if (!RegisterHotKey(
                 nullptr, hotkey.id, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, hotkey.key)) {
@@ -1367,7 +1379,7 @@ void run(const Options& options) {
     int lastGuardBlocked = -1;
     bool guardDisabledLogged = false;
     float cutoffSmooth = 0.15f;
-    std::cout << "Rendering. Ctrl+Win+R = recenter, Ctrl+Win+Q = quit." << std::endl;
+    std::cout << "Rendering. Ctrl+Win+R = recenter, Ctrl+Win+End = quit." << std::endl;
 
     // The loop needs little CPU time but must wake promptly before each vertical
     // blank, even when other apps keep every core busy.
@@ -2072,7 +2084,7 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
             g_recenterRequested = false;
             // The hotkeys are registered to this thread inside run() and
             // outlive the activation, but this loop never pumped messages:
-            // Ctrl+Win+Q was dead while parked and any queued WM_HOTKEY
+            // Ctrl+Win+End was dead while parked and any queued WM_HOTKEY
             // stale-fired on the next activation. Pump here so quit works
             // and nothing leaks into the next compositor session.
             MSG parkedMessage{};
