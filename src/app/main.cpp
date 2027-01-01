@@ -978,13 +978,15 @@ void run(const Options& options) {
                 // recent unplug. An empty capture means the previous restore
                 // never fired - the windows never came back, as in rapid
                 // re-unplug chains - so the unrestored token must survive
-                // rather than be erased by reflow noise. Output positions
-                // still refresh either way: they are topology truth, not
-                // per-window intent.
+                // rather than be erased by reflow noise. Windows and outputs
+                // stay atomic: every window record's monitorOrdinal indexes
+                // the outputs array captured at the same moment, so
+                // refreshing outputs alone would point ordinals at rects
+                // from a topology the windows were never placed in. Stale
+                // attach positions cost little - reconcile validates them
+                // against occupied space either way.
                 if (!fresh.windows.empty()) {
                     g_workspaceSnapshot = fresh;
-                } else if (!fresh.outputs.empty()) {
-                    g_workspaceSnapshot.outputs = fresh.outputs;
                 }
             } catch (...) {
             }
@@ -1164,13 +1166,26 @@ void run(const Options& options) {
     // desktop re-layout.
     {
         const auto orphans = VirtualDisplayBackend::orphanedOutputs();
+        // DISPLAYn numbers are recycled across boots and driver states, so
+        // a stale marker can name an output that is no longer virtual at
+        // all. Only detach names that still enumerate as MttVDD outputs -
+        // detaching by name alone could unseat a physical display that
+        // recycled the number.
+        std::vector<std::wstring> virtualNames;
+        for (const VirtualOutputInfo& info : VirtualDisplayBackend::enumerateOutputs()) {
+            virtualNames.push_back(info.deviceName);
+        }
         bool stagedAny = false;
         for (const std::wstring& orphan : orphans) {
-            std::wcerr << L"releasing orphaned virtual display " << orphan << L"\n";
-            stagedAny |= VirtualDisplayBackend::stageDetach(orphan);
+            if (std::ranges::find(virtualNames, orphan) != virtualNames.end()) {
+                std::wcerr << L"releasing orphaned virtual display " << orphan << L"\n";
+                stagedAny |= VirtualDisplayBackend::stageDetach(orphan);
+            }
         }
         // Markers are only dropped once the detach commits: an unapplied
-        // orphan stays tracked and gets retried on the next launch.
+        // orphan stays tracked and gets retried on the next launch. Markers
+        // whose names no longer enumerate as virtual are dropped
+        // unconditionally - a wrong-name marker can never be acted on safely.
         if (!stagedAny || VirtualDisplayBackend::applyChanges()) {
             for (const std::wstring& orphan : orphans) {
                 VirtualDisplayBackend::unmarkOwned(orphan);
@@ -1379,6 +1394,10 @@ void run(const Options& options) {
     // Mutable: an active left-button drag defers the restore rather than
     // teleporting the window out from under the cursor.
     double workspaceRestoreAtSeconds = 1.5;
+    // Hard deadline for enumeration retries: virtuals that have not
+    // surfaced by then never will, and the token is better consumed than
+    // replayed into a much-later topology.
+    const double workspaceRestoreDeadline = workspaceRestoreAtSeconds + 6.0;
 
     FrameRecorder recorder;
     if (options.record) {
@@ -1770,12 +1789,23 @@ void run(const Options& options) {
                     restoreWorkspaceSnapshot(g_workspaceSnapshot, virtualNames);
                 std::printf("workspace restore: %d windows restored, %d skipped\n",
                     outcome.restored, outcome.skipped);
-                // Consume once: the token is spent whether every window
-                // restored or half skipped. Positions are current truth now,
-                // and a stale replay on a later activation would fight the
-                // user's own rearrangement.
-                g_workspaceSnapshot.windows.clear();
-                workspaceRestorePending = false;
+                // Enumeration lag is not a verdict: when no slots resolved,
+                // every skip was infrastructural, and consuming the token
+                // would discard positions for windows that are still alive.
+                // Retry until the deadline instead - the common slow-attach
+                // case resolves within a second or two.
+                if (outcome.slotsAvailable == 0 && !g_workspaceSnapshot.windows.empty() &&
+                    seconds < workspaceRestoreDeadline) {
+                    std::printf("  (no virtual slots enumerable yet; retrying)\n");
+                    workspaceRestoreAtSeconds = seconds + 0.5;
+                } else {
+                    // Consume once: the token is spent whether every window
+                    // restored or half skipped. Positions are current truth
+                    // now, and a stale replay on a later activation would
+                    // fight the user's own rearrangement.
+                    g_workspaceSnapshot.windows.clear();
+                    workspaceRestorePending = false;
+                }
             }
         }
         // The glasses display has no usable desktop of its own - the
@@ -2058,9 +2088,16 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
     struct VirtualSweepOnExit {
         ~VirtualSweepOnExit() {
             try {
+                // Only outputs this application owns are detached: MttVDD is
+                // a shared system resource, and sweeping everything attached
+                // would destroy virtual monitors the user created by hand or
+                // through another tool. Ownership survives in the marker file
+                // even for instances that never ran an activation.
+                const std::vector<std::wstring> owned = VirtualDisplayBackend::ownedOutputs();
                 std::vector<std::wstring> attachedNames;
                 for (const VirtualOutputInfo& info : VirtualDisplayBackend::enumerateOutputs()) {
-                    if (info.attachedToDesktop) {
+                    if (info.attachedToDesktop &&
+                        std::ranges::find(owned, info.deviceName) != owned.end()) {
                         attachedNames.push_back(info.deviceName);
                         VirtualDisplayBackend::stageDetach(info.deviceName);
                     }
@@ -2086,10 +2123,21 @@ int glassdeskMain(int argc, wchar_t* argv[]) {
     // a full desktop re-layout.
     {
         const auto orphans = VirtualDisplayBackend::orphanedOutputs();
+        // DISPLAYn numbers are recycled across boots and driver states, so
+        // a stale marker can name an output that is no longer virtual at
+        // all. Only detach names that still enumerate as MttVDD outputs -
+        // detaching by name alone could unseat a physical display that
+        // recycled the number.
+        std::vector<std::wstring> virtualNames;
+        for (const VirtualOutputInfo& info : VirtualDisplayBackend::enumerateOutputs()) {
+            virtualNames.push_back(info.deviceName);
+        }
         bool stagedAny = false;
         for (const std::wstring& orphan : orphans) {
-            std::wcerr << L"releasing orphaned virtual display " << orphan << L"\n";
-            stagedAny |= VirtualDisplayBackend::stageDetach(orphan);
+            if (std::ranges::find(virtualNames, orphan) != virtualNames.end()) {
+                std::wcerr << L"releasing orphaned virtual display " << orphan << L"\n";
+                stagedAny |= VirtualDisplayBackend::stageDetach(orphan);
+            }
         }
         // Markers are only dropped once the detach commits: an unapplied
         // orphan stays tracked and gets retried on the next launch.
