@@ -62,7 +62,23 @@ HidDevice HidDevice::open(const std::wstring& path) {
         FILE_FLAG_OVERLAPPED,
         nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
-        throwLastError("CreateFileW(HID)");
+        // Some driver stacks refuse write access even when streaming reads
+        // would work fine. Fall back to read-only rather than losing the
+        // device entirely; command writes will simply fail later.
+        if (GetLastError() != ERROR_ACCESS_DENIED) {
+            throwLastError("CreateFileW(HID)");
+        }
+        handle = CreateFileW(
+            path.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            throwLastError("CreateFileW(HID)");
+        }
     }
 
     HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -150,6 +166,13 @@ bool HidDevice::readReport(
 
     const DWORD waitResult = WaitForSingleObject(asHandle(event_), timeoutMs);
     if (waitResult == WAIT_TIMEOUT) {
+        // The read can complete between the wait timing out and the cancel:
+        // throwing those bytes away is lost rotation at 1 kHz, so consume a
+        // winner instead of discarding it.
+        if (GetOverlappedResult(asHandle(handle_), &overlapped, &bytesTransferred, FALSE)) {
+            bytesRead = bytesTransferred;
+            return bytesRead != 0;
+        }
         cancelAndRetireIo(asHandle(handle_), overlapped);
         return false;
     }

@@ -10,6 +10,13 @@ namespace glassdesk {
 // Minimal overlapped Windows HID handle used by the probe. It is intentionally
 // Windows-only; the rest of GlassDesk can depend on this class without pulling in
 // a third-party HID abstraction for Phase 0.
+//
+// Thread affinity: one instance is single-threaded, including destruction.
+// Reads and writes share one manual-reset completion event, so a concurrent
+// write would reset the event out from under a blocked reader, and closing
+// the handle while another thread has overlapped IO in flight would leave
+// the kernel writing into a dead stack OVERLAPPED. Owning each channel to
+// its thread (as the tracker does) satisfies this by construction.
 class HidDevice {
 public:
     HidDevice(const HidDevice&) = delete;
