@@ -245,10 +245,16 @@ void ImuTracker::threadMain() {
             // overlapped operation, a couple of microseconds against the
             // millisecond sample budget. When it returns data there is a
             // real backlog and the loop integrates it before publishing.
-            // The burst cap keeps a malfunctioning device that floods the
-            // pipe faster than real time from starving the stop flag.
+            // The burst cap is checked BEFORE dequeuing more, never after:
+            // a report already read out of the FIFO but left unintegrated
+            // would be lost rotation, which orientation cannot recover.
+            // The remainder of an over-long backlog is picked up by the
+            // next blocking read as usual.
+            if (++drained >= 64) {
+                break;
+            }
             const std::span<const uint8_t> more = channel.readReport(0);
-            if (more.empty() || ++drained >= 64) {
+            if (more.empty()) {
                 break;
             }
             report = more;

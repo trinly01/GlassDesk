@@ -223,7 +223,7 @@ struct CrossCaptureWorker {
 
     // Publication ring: the worker writes one slot fully, then publishes
     // the sequence with release ordering. Three slots give the consumer
-    // ~48 ms of slack at the 60 fps cap before a slot can be overwritten
+    // ~33 ms of slack at the 90 fps cap before a slot can be overwritten
     // mid-read; a torn read would self-correct on the next frame anyway.
     static constexpr int kRingSlots = 3;
     static constexpr UINT kMaxPublishedRects = 64;
@@ -879,7 +879,10 @@ void DesktopDuplication::consumePublishedFrame() {
     // vector already degrades to full on its own (overflow, overwrite, dims
     // change, rect-query failure), so the periodic hygiene upload is only a
     // hedge against driver-level rect lies; keep it rare, because this full
-    // upload is a multi-millisecond CPU memcpy on the render thread.
+    // upload is a multi-millisecond CPU memcpy on the render thread. The
+    // trade-off is explicit: if a driver ever lied about coverage, the
+    // texture could show stale content for up to ~1200 partial uploads
+    // (tens of seconds) before the hedge corrects it.
     bool fullUpload = textureRecreated || anyOverflow || dimsMismatch ||
         mergedCount == 0 || mergedCount > 32 ||
         partialSinceFull_ >= 1200 ||

@@ -93,6 +93,10 @@ public:
     uint64_t partialCopies() const { return partialCopies_; }
     uint64_t fullCopies() const { return fullCopies_; }
 
+    // True when capture runs on a foreign adapter: frames arrive via the
+    // worker's ring and uploads land on the render thread as CPU copies.
+    bool crossDevice() const { return crossDevice_; }
+
 private:
     bool createDuplication();
     bool copyFrameTexture(IDXGIResource* resource);

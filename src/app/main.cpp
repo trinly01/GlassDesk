@@ -1588,9 +1588,16 @@ void run(const Options& options) {
 
         // Capture polling is cheap and non-blocking, and must keep running
         // even while idle or new desktop frames would never be noticed.
-        const auto pollCapture = [&]() {
+        // includeForeign=false for the post-latch pass: a foreign source's
+        // render-thread upload is a CPU memcpy that can exceed the latch
+        // margin, while its content is already ~11 ms stale by cap design -
+        // the freshness win does not pay for the miss risk there.
+        const auto pollCapture = [&](bool includeForeign) {
             for (size_t i = 0; i < sources.size(); ++i) {
                 CaptureSource& source = sources[i];
+                if (!includeForeign && source.duplication.crossDevice()) {
+                    continue;
+                }
                 source.duplication.updateFrame();
                 if (source.duplication.texture() != nullptr) {
                     SpatialPanel& panel = panelStorage[panelBySource[i]];
@@ -1605,7 +1612,7 @@ void run(const Options& options) {
                 }
             }
         };
-        pollCapture();
+        pollCapture(true);
 
         // Cursor sprite: the position is sampled fresh every render frame,
         // which is what makes mouse movement perfectly smooth at full render
@@ -1890,8 +1897,10 @@ void run(const Options& options) {
         // present a full refresh late. A second non-blocking pass here costs
         // microseconds when nothing new arrived and picks up the youngest
         // possible desktop image when it did. AcquireNextFrame collapses
-        // pending frames, so this never duplicates copies.
-        pollCapture();
+        // pending frames, so this never duplicates copies. Foreign sources
+        // are skipped: their upload can outrun the latch margin and their
+        // content is already throttle-stale by design.
+        pollCapture(false);
 
         // With no fresh sample, hold the last measured pose rather than
         // snapping to the identity orientation: a frozen-but-correct wall
