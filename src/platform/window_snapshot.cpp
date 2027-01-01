@@ -103,6 +103,8 @@ BOOL CALLBACK captureWindowProc(HWND hwnd, LPARAM param) {
     VirtualWindowPlacement record;
     record.hwnd = hwnd;
     record.processId = processId;
+    GetClassNameW(hwnd, record.className,
+        static_cast<int>(std::size(record.className)));
     record.monitorOrdinal = ordinal;
     record.placement = placement;
     record.normalRelative = {
@@ -297,11 +299,15 @@ RestoreOutcome restoreWorkspaceSnapshot(const WorkspaceSnapshot& snapshot,
                                         const std::vector<std::wstring>& currentVirtualNames) {
     RestoreOutcome outcome;
     const std::vector<OutputSlot> slots = outputSlots(currentVirtualNames);
+    outcome.slotsAvailable = static_cast<int>(slots.size());
     const POINT wsOrigin = workspaceOrigin();
     for (const VirtualWindowPlacement& record : snapshot.windows) {
         DWORD processId = 0;
         GetWindowThreadProcessId(record.hwnd, &processId);
-        const bool alive = IsWindow(record.hwnd) && processId == record.processId;
+        wchar_t className[std::size(record.className)] = {};
+        GetClassNameW(record.hwnd, className, static_cast<int>(std::size(className)));
+        const bool alive = IsWindow(record.hwnd) && processId == record.processId &&
+            wcscmp(className, record.className) == 0;
         const bool hasTarget = record.monitorOrdinal >= 0 &&
             record.monitorOrdinal < static_cast<int>(snapshot.outputs.size());
         if (!alive || !hasTarget) {

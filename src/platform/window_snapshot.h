@@ -19,6 +19,11 @@ namespace glassdesk {
 struct VirtualWindowPlacement {
     HWND hwnd = nullptr;
     uint32_t processId = 0;
+    // HWNDs are recycled aggressively, and a dead window's handle can be
+    // reassigned to a new window of the SAME process before the restore
+    // fires. The class name pins identity closely enough that a recycled
+    // handle is skipped instead of force-placed.
+    wchar_t className[64] = {};
     // Index into the x-sorted virtual output list at capture time. The same
     // ordinal maps to the same spatial slot after reattach, which makes the
     // record immune to \\.\DISPLAYn name churn across detach cycles.
@@ -49,6 +54,11 @@ WorkspaceSnapshot captureWorkspaceSnapshot(const std::vector<std::wstring>& virt
 struct RestoreOutcome {
     int restored = 0;
     int skipped = 0;
+    // How many virtual output slots resolved for placement. Zero means the
+    // just-attached virtuals are not enumerable yet, so every skip was
+    // infrastructural rather than real - the caller must retry rather than
+    // consume the token.
+    int slotsAvailable = 0;
 };
 
 // Replays a snapshot onto the currently attached virtual outputs. Windows

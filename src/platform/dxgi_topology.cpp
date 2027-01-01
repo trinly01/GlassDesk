@@ -55,7 +55,7 @@ std::unordered_map<std::wstring, Win32DisplayInfo> enumerateWin32Displays() {
     return result;
 }
 
-void fillDisplayModes(const std::wstring& deviceName, DxgiOutputInfo& output) {
+void fillCurrentMode(const std::wstring& deviceName, DxgiOutputInfo& output) {
     DEVMODEW current{};
     current.dmSize = sizeof(current);
     if (EnumDisplaySettingsExW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &current, 0)) {
@@ -63,7 +63,12 @@ void fillDisplayModes(const std::wstring& deviceName, DxgiOutputInfo& output) {
         output.currentHeight = current.dmPelsHeight;
         output.currentRefreshHz = current.dmDisplayFrequency;
     }
+}
 
+// The full per-output mode scan is tens of milliseconds of registry I/O per
+// output and only the probe consumes it; the compositor asks for current
+// mode only.
+void fillDisplayModes(const std::wstring& deviceName, DxgiOutputInfo& output) {
     std::set<std::tuple<uint32_t, uint32_t, uint32_t>> uniqueModeSet;
     std::set<uint32_t> refreshSet;
     DEVMODEW mode{};
@@ -107,7 +112,7 @@ bool looksLikeXrealMonitor(const DxgiOutputInfo& output) {
 
 } // namespace
 
-DxgiTopology enumerateDxgiTopology() {
+DxgiTopology enumerateDxgiTopology(bool fullModes) {
     DxgiTopology topology;
     const auto win32Displays = enumerateWin32Displays();
 
@@ -164,7 +169,10 @@ DxgiTopology enumerateDxgiTopology() {
                 output.monitorString = displayIt->second.monitorString;
                 output.monitorDeviceId = displayIt->second.monitorDeviceId;
             }
-            fillDisplayModes(output.deviceName, output);
+            fillCurrentMode(output.deviceName, output);
+            if (fullModes) {
+                fillDisplayModes(output.deviceName, output);
+            }
             output.suspectedXrealAir = looksLikeXrealMonitor(output);
             adapterInfo.outputs.push_back(std::move(output));
         }

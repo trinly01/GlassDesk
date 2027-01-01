@@ -49,6 +49,9 @@ struct DxgiTopology {
     std::vector<DxgiAdapterInfo> adapters;
 };
 
-DxgiTopology enumerateDxgiTopology();
+// Enumerates adapter/output topology. fullModes adds the expensive
+// per-output mode scan (tens of milliseconds each) that only diagnostics
+// consume; pass false on any latency-sensitive path.
+DxgiTopology enumerateDxgiTopology(bool fullModes = false);
 
 } // namespace glassdesk

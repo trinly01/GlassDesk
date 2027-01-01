@@ -242,7 +242,7 @@ void queryMcu(const glassdesk::XrealHidTopology& xreal, bool showIdentifiers) {
 
 void printDxgiTopology() {
     std::wcout << L"\n== DXGI/display topology ==\n";
-    const glassdesk::DxgiTopology topology = glassdesk::enumerateDxgiTopology();
+    const glassdesk::DxgiTopology topology = glassdesk::enumerateDxgiTopology(true);
     if (topology.adapters.empty()) {
         std::wcout << L"No DXGI adapters found.\n";
         return;
