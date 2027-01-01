@@ -31,9 +31,10 @@ void cancelAndRetireIo(HANDLE handle, OVERLAPPED& overlapped) {
 } // namespace
 
 HidDevice::HidDevice(HidDevice&& other) noexcept
-    : handle_(other.handle_), event_(other.event_) {
+    : handle_(other.handle_), event_(other.event_), readOnly_(other.readOnly_) {
     other.handle_ = nullptr;
     other.event_ = nullptr;
+    other.readOnly_ = false;
 }
 
 HidDevice& HidDevice::operator=(HidDevice&& other) noexcept {
@@ -41,8 +42,10 @@ HidDevice& HidDevice::operator=(HidDevice&& other) noexcept {
         close();
         handle_ = other.handle_;
         event_ = other.event_;
+        readOnly_ = other.readOnly_;
         other.handle_ = nullptr;
         other.event_ = nullptr;
+        other.readOnly_ = false;
     }
     return *this;
 }
@@ -79,6 +82,7 @@ HidDevice HidDevice::open(const std::wstring& path) {
         if (handle == INVALID_HANDLE_VALUE) {
             throwLastError("CreateFileW(HID)");
         }
+        result.readOnly_ = true;
     }
 
     HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -95,6 +99,11 @@ HidDevice HidDevice::open(const std::wstring& path) {
 }
 
 void HidDevice::writeReport(std::span<const uint8_t> report, uint32_t timeoutMs) {
+    if (readOnly_) {
+        throw std::system_error(
+            static_cast<int>(ERROR_ACCESS_DENIED), std::system_category(),
+            "WriteFile(HID): device opened read-only");
+    }
     if (report.empty() || report.size() > MAXDWORD) {
         throw std::invalid_argument("invalid HID report size");
     }

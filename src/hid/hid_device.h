@@ -36,12 +36,18 @@ public:
         size_t& bytesRead,
         uint32_t timeoutMs);
 
+    // True when the device only accepted read access at open time. Command
+    // writes on such a handle throw with a message that names the cause,
+    // rather than an undiagnosed access-denied deep in the retry loop.
+    bool readOnly() const { return readOnly_; }
+
 private:
     HidDevice() = default;
     void close() noexcept;
 
     void* handle_ = nullptr;
     void* event_ = nullptr;
+    bool readOnly_ = false;
 };
 
 } // namespace glassdesk

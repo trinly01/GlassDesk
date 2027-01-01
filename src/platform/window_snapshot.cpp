@@ -305,9 +305,14 @@ RestoreOutcome restoreWorkspaceSnapshot(const WorkspaceSnapshot& snapshot,
         DWORD processId = 0;
         GetWindowThreadProcessId(record.hwnd, &processId);
         wchar_t className[std::size(record.className)] = {};
-        GetClassNameW(record.hwnd, className, static_cast<int>(std::size(className)));
+        const int classLength =
+            GetClassNameW(record.hwnd, className, static_cast<int>(std::size(className)));
+        // Windows class names are case-insensitive atoms, hence the folding
+        // compare. A captured class that cannot be read back now means the
+        // handle answers to something else - skip toward safety rather than
+        // force-place a recycled window.
         const bool alive = IsWindow(record.hwnd) && processId == record.processId &&
-            wcscmp(className, record.className) == 0;
+            classLength > 0 && _wcsicmp(className, record.className) == 0;
         const bool hasTarget = record.monitorOrdinal >= 0 &&
             record.monitorOrdinal < static_cast<int>(snapshot.outputs.size());
         if (!alive || !hasTarget) {

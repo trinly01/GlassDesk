@@ -1,7 +1,9 @@
 #include "display/virtual_display_backend.h"
 
 #include <algorithm>
+#include <cwctype>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 
 #include <windows.h>
@@ -75,7 +77,13 @@ bool parseMarkerLine(const std::wstring& line, MarkerEntry& entry) {
     }
     entry.creationTicks = 0;
     try {
-        entry.creationTicks = std::stoull(second);
+        size_t consumed = 0;
+        entry.creationTicks = std::stoull(second, &consumed);
+        // Partial parses are corruption, not data: "12abc" must not yield
+        // a bogus creation time that condemns a live owner as dead.
+        if (consumed != second.size() || second.empty() || !iswdigit(second[0])) {
+            return false;
+        }
     } catch (...) {
         return false;
     }
@@ -223,6 +231,12 @@ void VirtualDisplayBackend::markOwned(const std::wstring& deviceName) {
     }
     std::wofstream file(markerPath(), std::ios::app);
     file << GetCurrentProcessId() << L" " << selfCreationTicks() << L" " << deviceName << L"\n";
+    // A failed write leaves an attached display with no durable ownership:
+    // a hard crash then strands it beyond the reach of both sweeps. Loud,
+    // because the failure is otherwise invisible until exactly that crash.
+    if (!file) {
+        std::wcerr << L"warning: ownership marker write failed for " << deviceName << L"\n";
+    }
 }
 
 void VirtualDisplayBackend::unmarkOwned(const std::wstring& deviceName) {
