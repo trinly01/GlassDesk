@@ -10,15 +10,77 @@ namespace glassdesk {
 
 namespace {
 
-bool isVirtualAdapterString(const wchar_t* deviceString) {
-    // The VirtualDrivers/MttVDD device description. Match loosely so driver
-    // renames do not silently disable the feature.
-    return wcsstr(deviceString, L"Virtual Display") != nullptr;
+bool isVirtualAdapter(const DISPLAY_DEVICEW& device) {
+    // Identity comes from the hardware ID in the device instance path
+    // (ROOT\MTTVDD\...), not the adapter description: "Virtual Display" as
+    // a substring also matches Parsec and other third-party virtual display
+    // drivers, and adopting or detaching another product's monitor is
+    // destructive. The MttVDD inf registers both Root\MttVDD and MttVDD.
+    wchar_t id[256];
+    wcsncpy_s(id, device.DeviceID, _TRUNCATE);
+    _wcsupr_s(id);
+    return wcsstr(id, L"MTTVDD") != nullptr;
 }
 
 LONG stageMode(const std::wstring& deviceName, DEVMODEW& mode) {
     return ChangeDisplaySettingsExW(
         deviceName.c_str(), &mode, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+}
+
+
+// PID plus creation-time identity. A bare PID cannot tell a recycled
+// process slot from the original owner: the PID of a long-dead GlassDesk
+// belongs to some unrelated process within days of uptime, and treating
+// that process as the owner strands the orphaned display forever.
+// Creation time is only checked when the marker carries one - legacy
+// two-field markers degrade to the old PID-only test rather than being
+// dropped as unparseable.
+bool processExists(uint32_t pid, uint64_t creationTicks) {
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (handle == nullptr) {
+        return false;
+    }
+    DWORD code = 0;
+    bool running = GetExitCodeProcess(handle, &code) && code == STILL_ACTIVE;
+    if (running && creationTicks != 0) {
+        FILETIME creation{}, exit{}, kernel{}, user{};
+        if (GetProcessTimes(handle, &creation, &exit, &kernel, &user)) {
+            const uint64_t actual =
+                (static_cast<uint64_t>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+            running = actual == creationTicks;
+        }
+    }
+    CloseHandle(handle);
+    return running;
+}
+
+// One marker line: pid, optional creation ticks, device name. Legacy lines
+// have no tick field; device names never contain whitespace either way.
+struct MarkerEntry {
+    uint32_t pid = 0;
+    uint64_t creationTicks = 0;
+    std::wstring name;
+};
+
+bool parseMarkerLine(const std::wstring& line, MarkerEntry& entry) {
+    std::wistringstream stream(line);
+    std::wstring second, third;
+    if (!(stream >> entry.pid >> second)) {
+        return false;
+    }
+    if (!(stream >> third)) {
+        // Legacy form: pid name.
+        entry.name = second;
+        return true;
+    }
+    entry.creationTicks = 0;
+    try {
+        entry.creationTicks = std::stoull(second);
+    } catch (...) {
+        return false;
+    }
+    entry.name = third;
+    return true;
 }
 
 } // namespace
@@ -31,7 +93,7 @@ std::vector<VirtualOutputInfo> VirtualDisplayBackend::enumerateOutputs() {
         if (!EnumDisplayDevicesW(nullptr, index, &device, 0)) {
             break;
         }
-        if (!isVirtualAdapterString(device.DeviceString)) {
+        if (!isVirtualAdapter(device)) {
             continue;
         }
         VirtualOutputInfo info;
@@ -139,13 +201,28 @@ std::wstring VirtualDisplayBackend::markerPath() {
     return dir + L"\\owned-virtual-displays.txt";
 }
 
+namespace {
+
+// Creation time of the calling process as 100ns ticks: written into every
+// ownership marker so a dead owner's recycled PID cannot keep a genuinely
+// orphaned display claimed forever, nor a live foreign process condemned.
+uint64_t selfCreationTicks() {
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) {
+        return 0;
+    }
+    return (static_cast<uint64_t>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+}
+
+} // namespace
+
 void VirtualDisplayBackend::markOwned(const std::wstring& deviceName) {
     auto entries = ownedOutputs();
     if (std::ranges::find(entries, deviceName) != entries.end()) {
         return;
     }
     std::wofstream file(markerPath(), std::ios::app);
-    file << GetCurrentProcessId() << L" " << deviceName << L"\n";
+    file << GetCurrentProcessId() << L" " << selfCreationTicks() << L" " << deviceName << L"\n";
 }
 
 void VirtualDisplayBackend::unmarkOwned(const std::wstring& deviceName) {
@@ -156,10 +233,8 @@ void VirtualDisplayBackend::unmarkOwned(const std::wstring& deviceName) {
         // Compare the parsed device field, not a substring: "\\.\DISPLAY1"
         // is a prefix of "\\.\DISPLAY10", so a substring match would erase
         // the wrong owner's marker and orphan the surviving display.
-        std::wistringstream stream(line);
-        uint32_t pid = 0;
-        std::wstring name;
-        if ((stream >> pid >> name) && name == deviceName) {
+        MarkerEntry entry;
+        if (parseMarkerLine(line, entry) && entry.name == deviceName) {
             continue;
         }
         lines.push_back(line);
@@ -173,31 +248,15 @@ void VirtualDisplayBackend::unmarkOwned(const std::wstring& deviceName) {
     }
 }
 
-namespace {
-
-bool processExists(uint32_t pid) {
-    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (handle == nullptr) {
-        return false;
-    }
-    DWORD code = 0;
-    const bool running = GetExitCodeProcess(handle, &code) && code == STILL_ACTIVE;
-    CloseHandle(handle);
-    return running;
-}
-
-} // namespace
 
 std::vector<std::wstring> VirtualDisplayBackend::ownedOutputs() {
     std::vector<std::wstring> result;
     std::wifstream file(markerPath());
     std::wstring line;
     while (std::getline(file, line)) {
-        std::wistringstream stream(line);
-        uint32_t pid = 0;
-        std::wstring name;
-        if (stream >> pid >> name) {
-            result.push_back(name);
+        MarkerEntry entry;
+        if (parseMarkerLine(line, entry)) {
+            result.push_back(entry.name);
         }
     }
     return result;
@@ -208,11 +267,10 @@ std::vector<std::wstring> VirtualDisplayBackend::orphanedOutputs() {
     std::wifstream file(markerPath());
     std::wstring line;
     while (std::getline(file, line)) {
-        std::wistringstream stream(line);
-        uint32_t pid = 0;
-        std::wstring name;
-        if ((stream >> pid >> name) && !processExists(pid)) {
-            result.push_back(name);
+        MarkerEntry entry;
+        if (parseMarkerLine(line, entry) &&
+            !processExists(entry.pid, entry.creationTicks)) {
+            result.push_back(entry.name);
         }
     }
     return result;
