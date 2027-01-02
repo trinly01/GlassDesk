@@ -86,11 +86,15 @@ target_link_libraries(glassdesk-tests PRIVATE glassdesk-core)
 add_executable(glassdesk-tracking-tests tests/test_tracking.cpp)
 target_link_libraries(glassdesk-tracking-tests PRIVATE glassdesk-core)
 
+add_executable(glassdesk-warp-tests tests/test_warp_math.cpp)
+target_link_libraries(glassdesk-warp-tests PRIVATE glassdesk-core)
+
 include(CTest)
 if(BUILD_TESTING)
     add_test(NAME protocol COMMAND glassdesk-tests)
     add_test(NAME tracking COMMAND glassdesk-tracking-tests)
     add_test(NAME layout COMMAND glassdesk-layout-tests)
+    add_test(NAME warp_math COMMAND glassdesk-warp-tests)
 endif()
 
 add_executable(glassdesk-layout-tests tests/test_layout.cpp)
