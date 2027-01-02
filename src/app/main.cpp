@@ -237,8 +237,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         // Resume from suspend leaves the duplication and IMU device in an
         // undefined state; the recovery machinery handles them but only
         // after discovering errors. Nudging revalidation makes recovery
-        // deterministic and immediate.
-        if (wParam == PBT_APMRESUMESUSPEND) {
+        // deterministic and immediate. RESUMEAUTOMATIC is the first
+        // broadcast sent on virtually every resume - modern standby and
+        // many S3 resumes never emit RESUMESUSPEND.
+        if (wParam == PBT_APMRESUMESUSPEND || wParam == PBT_APMRESUMEAUTOMATIC) {
             g_displayChanged = true;
         }
         return 0;
