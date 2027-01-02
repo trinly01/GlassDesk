@@ -46,11 +46,15 @@ public:
     // frame is rendered at cameraOrientation into an overscanned target and
     // then rotationally reprojected to warpOrientation just before Present,
     // so pose age at photon is the warp draw, not the whole render.
+    // warpOrientationEnd: same estimate one scanout duration later; the
+    // warp interpolates per scanline because the top row's photons leave
+    // the panel a full refresh before the bottom row's.
     // verticalFovRadians: projection FOV matching the physical optics estimate.
     void render(
         D3D11PresentTarget& target,
         const Quat& cameraOrientation,
         const Quat& warpOrientation,
+        const Quat& warpOrientationEnd,
         float verticalFovRadians,
         float timeSeconds,
         std::span<const SpatialPanel> panels);
@@ -72,6 +76,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> constantBuffer_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> warpConstantBuffer_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> warpSampler_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> cursorBlend_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> cursorXorBlend_;
     // Overscanned scene target the wall renders into before the warp pass.

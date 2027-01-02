@@ -94,11 +94,22 @@ float4 PatternPS(PSInput input) : SV_Target {
 // the render camera by deltaRotation, and projects it through the wider
 // overscan projection to find the source texel.
 cbuffer WarpConstants : register(b1) {
-    float4 deltaRow0;
-    float4 deltaRow1;
-    float4 deltaRow2;
-    float4 warpParams;  // overscan, tanHalfX, tanHalfY, unused
+    float4 deltaStartVec;  // xyz: rotation vector at scanout start (top row)
+    float4 deltaEndVec;    // xyz: rotation vector at scanout end (bottom row)
+    float4 warpParams;     // overscan, tanHalfX, tanHalfY, unused
 };
+
+// Rodrigues rotation of v by the rotation vector rv (axis * angle).
+float3 rotateVec(float3 v, float3 rv) {
+    const float angle = length(rv);
+    if (angle < 1e-7) {
+        return v;
+    }
+    const float3 axis = rv / angle;
+    const float c = cos(angle);
+    const float s = sin(angle);
+    return v * c + cross(axis, v) * s + axis * dot(axis, v) * (1.0 - c);
+}
 
 Texture2D sceneTexture : register(t1);
 SamplerState sceneSampler : register(s1);
@@ -125,11 +136,16 @@ float4 WarpPS(WarpOutput input) : SV_Target {
     // Ray in the warp camera: +Z forward, y up, x = ndc.x*tan(fovX/2).
     // warpParams = (overscan, tanHalfX, tanHalfY, unused).
     float3 ray = float3(ndc.x * warpParams.y, ndc.y * warpParams.z, 1.0);
-    // Rotate into the render camera (row-vector: dir * M), then project
-    // through the overscan projection: its tangents are `overscan` times
-    // the nominal ones.
-    const float3 src =
-        ray.x * deltaRow0.xyz + ray.y * deltaRow1.xyz + ray.z * deltaRow2.xyz;
+    // Scanout-aware correction: the top scanline's photons leave the panel
+    // a full refresh before the bottom ones, so each row warps by the delta
+    // valid at ITS photon time. Rotation vectors interpolate linearly here
+    // because start and end share the same axis to well under a degree.
+    const float scanoutFraction = (1.0 - ndc.y) * 0.5;
+    const float3 deltaVec = deltaStartVec.xyz +
+        (deltaEndVec.xyz - deltaStartVec.xyz) * scanoutFraction;
+    // Rotate into the render camera, then project through the overscan
+    // projection: its tangents are `overscan` times the nominal ones.
+    const float3 src = rotateVec(ray, deltaVec);
     if (src.z < 1e-4) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
@@ -215,7 +231,7 @@ void SceneRenderer::initialize(ID3D11Device* device) {
         D3D11_CPU_ACCESS_WRITE);
     checkHr(device->CreateBuffer(&constantDesc, nullptr, &constantBuffer_), "CreateBuffer");
     const CD3D11_BUFFER_DESC warpDesc(
-        4 * sizeof(float) * 4,
+        3 * sizeof(float) * 4,
         D3D11_BIND_CONSTANT_BUFFER,
         D3D11_USAGE_DYNAMIC,
         D3D11_CPU_ACCESS_WRITE);
@@ -224,6 +240,18 @@ void SceneRenderer::initialize(ID3D11Device* device) {
     // The default sampler is trilinear with clamped addressing.
     const CD3D11_SAMPLER_DESC samplerDesc(D3D11_DEFAULT);
     checkHr(device->CreateSamplerState(&samplerDesc, &sampler_), "CreateSamplerState");
+
+    // The warp pass samples with black border: out-of-margin reads are
+    // pixels the overscan never covered, and clamping would smear whatever
+    // edge content happened to be outermost. Black reads as beyond-panel,
+    // matching production ATW implementations (Oculus, Monado).
+    D3D11_SAMPLER_DESC warpSamplerDesc{};
+    warpSamplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    warpSamplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_BORDER;
+    warpSamplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_BORDER;
+    warpSamplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+    warpSamplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    checkHr(device->CreateSamplerState(&warpSamplerDesc, &warpSampler_), "CreateSamplerState(warp)");
 
     D3D11_BLEND_DESC blendDesc{};
     blendDesc.RenderTarget[0].BlendEnable = TRUE;
@@ -276,6 +304,7 @@ void SceneRenderer::render(
     D3D11PresentTarget& target,
     const Quat& cameraOrientation,
     const Quat& warpOrientation,
+    const Quat& warpOrientationEnd,
     float verticalFovRadians,
     float timeSeconds,
     std::span<const SpatialPanel> panels) {
@@ -405,25 +434,29 @@ void SceneRenderer::render(
     context->VSSetConstantBuffers(1, 1, warpConstantBuffer_.GetAddressOf());
     context->PSSetConstantBuffers(1, 1, warpConstantBuffer_.GetAddressOf());
     context->PSSetShaderResources(1, 1, sceneSrv_.GetAddressOf());
-    context->PSSetSamplers(1, 1, sampler_.GetAddressOf());
+    context->PSSetSamplers(1, 1, warpSampler_.GetAddressOf());
 
-    const Quat delta = (cameraOrientation.conjugate() * warpOrientation).normalized();
-    const Mat4 deltaMat = Mat4::fromQuaternion(delta);
+    // Rotation vectors of the pose delta at scanout start and end. The
+    // shader interpolates per scanline; start and end share an axis closely
+    // enough that vector lerp is exact for practical purposes.
+    const Quat deltaStart =
+        (cameraOrientation.conjugate() * warpOrientation).normalized();
+    const Quat deltaEnd =
+        (cameraOrientation.conjugate() * warpOrientationEnd).normalized();
+    const Vec3 rotStart = deltaStart.toRotationVector();
+    const Vec3 rotEnd = deltaEnd.toRotationVector();
     const float aspect = width / height;
     const float tanHalfY = std::tan(verticalFovRadians * 0.5f);
     const float tanHalfX = aspect * tanHalfY;
     struct WarpParams {
-        float row0[4];
-        float row1[4];
-        float row2[4];
+        float startVec[4];
+        float endVec[4];
         float params[4];
     } warp{};
-    warp.row0[0] = deltaMat.m[0]; warp.row0[1] = deltaMat.m[1];
-    warp.row0[2] = deltaMat.m[2]; warp.row0[3] = 0.0f;
-    warp.row1[0] = deltaMat.m[4]; warp.row1[1] = deltaMat.m[5];
-    warp.row1[2] = deltaMat.m[6]; warp.row1[3] = 0.0f;
-    warp.row2[0] = deltaMat.m[8]; warp.row2[1] = deltaMat.m[9];
-    warp.row2[2] = deltaMat.m[10]; warp.row2[3] = 0.0f;
+    warp.startVec[0] = rotStart.x; warp.startVec[1] = rotStart.y;
+    warp.startVec[2] = rotStart.z; warp.startVec[3] = 0.0f;
+    warp.endVec[0] = rotEnd.x; warp.endVec[1] = rotEnd.y;
+    warp.endVec[2] = rotEnd.z; warp.endVec[3] = 0.0f;
     warp.params[0] = kOverscan;
     warp.params[1] = tanHalfX;
     warp.params[2] = tanHalfY;

@@ -233,6 +233,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_DISPLAYCHANGE:
         g_displayChanged = true;
         return 0;
+    case WM_POWERBROADCAST:
+        // Resume from suspend leaves the duplication and IMU device in an
+        // undefined state; the recovery machinery handles them but only
+        // after discovering errors. Nudging revalidation makes recovery
+        // deterministic and immediate.
+        if (wParam == PBT_APMRESUMESUSPEND) {
+            g_displayChanged = true;
+        }
+        return 0;
     default:
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
@@ -883,6 +892,14 @@ std::vector<RECT> attachedDesktopRects() {
 }
 
 void run(const Options& options) {
+    // Wearing the glasses IS active use, but Windows sees no input: without
+    // this the machine suspends mid-wear at the idle timeout. System-wide
+    // only - display power-off is fine since the panel is elsewhere.
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    struct ExecutionStateRestore {
+        ~ExecutionStateRestore() { SetThreadExecutionState(ES_CONTINUOUS); }
+    } executionStateRestore;
+
     const DxgiTopology topology = enumerateDxgiTopology();
     auto output = findOutput(topology, [&](const auto&, const DxgiOutputInfo& candidate) {
         return options.outputName.empty() ? candidate.suspectedXrealAir
@@ -1998,24 +2015,33 @@ void run(const Options& options) {
             poseFilterInit = false;
         }
 
-        // Late-warp pose for the rotational reprojection: the freshest
-        // tracker sample predicted to the same photon estimate, differenced
-        // against the unfiltered render pose and applied to the filtered
-        // one. Routing only the measured inter-sample rotation keeps the
-        // warp from reintroducing the sensor noise the pose filter removes.
+        // Late-warp poses for the scanout-aware rotational reprojection:
+        // the freshest tracker sample predicted to photon time at the top
+        // scanline (scanout start) and the bottom one (a full refresh
+        // later), each differenced against the unfiltered render pose and
+        // applied to the filtered one. Routing only the measured
+        // inter-sample rotation keeps the warp from reintroducing the
+        // sensor noise the pose filter removes.
         Quat warpCamera = camera;
+        Quat warpCameraEnd = camera;
         if (haveSample) {
             OrientationSample warpSample;
             if (tracker.buffer().latest(warpSample) &&
                 (now.QuadPart - warpSample.qpcTicks) / ticksPerSecond < 0.1) {
-                const double warpHorizon = predictMs / 1000.0 +
+                const double baseHorizon = predictMs / 1000.0 +
                     static_cast<double>(latchTime + target.pacer().latency() -
                         warpSample.qpcTicks) / ticksPerSecond;
-                const Quat unfilteredWarp = recenterInverse * computeView(
+                const double scanoutSeconds = 1.0 / refreshHz;
+                const Quat unfilteredWarpStart = recenterInverse * computeView(
                     warpSample,
-                    static_cast<float>(std::clamp(warpHorizon, 0.0, 0.05)));
+                    static_cast<float>(std::clamp(baseHorizon, 0.0, 0.05)));
+                const Quat unfilteredWarpEnd = recenterInverse * computeView(
+                    warpSample,
+                    static_cast<float>(std::clamp(baseHorizon + scanoutSeconds, 0.0, 0.05)));
                 warpCamera =
-                    (camera * (lastCamera.conjugate() * unfilteredWarp)).normalized();
+                    (camera * (lastCamera.conjugate() * unfilteredWarpStart)).normalized();
+                warpCameraEnd =
+                    (camera * (lastCamera.conjugate() * unfilteredWarpEnd)).normalized();
             }
         }
 
@@ -2024,10 +2050,13 @@ void run(const Options& options) {
         lastRenderSeconds = seconds;
 
         renderer.render(
-            target, camera, warpCamera,
+            target, camera, warpCamera, warpCameraEnd,
             options.verticalFovDeg * 3.14159265f / 180.0f,
             static_cast<float>(seconds), panelStorage);
-        recorder.record(target, seconds, camera, sample.orientation);
+        // The recorded image contains the warp reprojection, so the pose
+        // logged alongside it is the warp pose, not the pre-warp render
+        // pose: they are what the viewer actually saw.
+        recorder.record(target, seconds, warpCamera, sample.orientation);
         target.present(latchTime);
         recorder.flush(target);
         ++statsFrames;
