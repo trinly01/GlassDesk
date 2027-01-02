@@ -4,6 +4,7 @@
 #include <system_error>
 
 #include <windows.h>
+#include <hidsdi.h>
 
 namespace glassdesk {
 namespace {
@@ -95,6 +96,11 @@ HidDevice HidDevice::open(const std::wstring& path) {
 
     result.handle_ = handle;
     result.event_ = event;
+    // The hidclass driver's per-handle report ring defaults to ~32 reports;
+    // at a 1 kHz stream a scheduler stall past ~32 ms silently drops
+    // reports - lost rotation the fusion layer cannot recover. 512 entries
+    // costs ~32 KB of nonpaged pool and buys half a second of stall budget.
+    HidD_SetNumInputBuffers(asHandle(handle), 512);
     return result;
 }
 

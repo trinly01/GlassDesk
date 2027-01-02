@@ -51,7 +51,7 @@ add_library(glassdesk-render STATIC
 )
 
 target_include_directories(glassdesk-render PUBLIC src)
-target_link_libraries(glassdesk-render PUBLIC glassdesk-platform PRIVATE d3d11 d3dcompiler dxgi)
+target_link_libraries(glassdesk-render PUBLIC glassdesk-platform PRIVATE d3d11 d3dcompiler dxgi avrt)
 
 add_executable(glassdesk-probe src/probe/main.cpp)
 target_link_libraries(glassdesk-probe PRIVATE glassdesk-platform)

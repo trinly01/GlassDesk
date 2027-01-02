@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #include <windows.h>
+#include <avrt.h>
 
 namespace glassdesk {
 namespace {
@@ -60,6 +61,7 @@ TrackerStats ImuTracker::stats() const {
 }
 
 void ImuTracker::threadMain() {
+    HANDLE mmcssTask = nullptr;
     try {
         const std::vector<HidDeviceInfo> devices = enumerateHidDevices();
         const XrealHidTopology topology = findXrealAir2Pro(devices);
@@ -125,8 +127,14 @@ void ImuTracker::threadMain() {
         state_.notify_all();
 
         // Stale samples feed directly into head-pose error, and each one takes
-        // microseconds to process.
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        // microseconds to process. MMCSS "Pro Audio" gives the dynamic
+        // scheduler boost this thread needs without the fixed-priority
+        // inversion TIME_CRITICAL risks: at priority 15 the thread can starve
+        // the very kernel and USB threads that deliver its reports, which
+        // increases the jitter it exists to prevent.
+        DWORD mmcssTaskIndex = 0;
+        mmcssTask = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIndex);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
         MadgwickFilter fusion(0.5f);
         GyroBiasEstimator biasEstimator(biasCorrection);
@@ -281,6 +289,9 @@ void ImuTracker::threadMain() {
         lastError_ = error.what();
     } catch (...) {
         lastError_ = "unknown tracker failure";
+    }
+    if (mmcssTask != nullptr) {
+        AvRevertMmThreadCharacteristics(mmcssTask);
     }
     state_.store(State::Stopped, std::memory_order_release);
     state_.notify_all();
