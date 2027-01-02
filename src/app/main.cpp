@@ -1998,12 +1998,34 @@ void run(const Options& options) {
             poseFilterInit = false;
         }
 
+        // Late-warp pose for the rotational reprojection: the freshest
+        // tracker sample predicted to the same photon estimate, differenced
+        // against the unfiltered render pose and applied to the filtered
+        // one. Routing only the measured inter-sample rotation keeps the
+        // warp from reintroducing the sensor noise the pose filter removes.
+        Quat warpCamera = camera;
+        if (haveSample) {
+            OrientationSample warpSample;
+            if (tracker.buffer().latest(warpSample) &&
+                (now.QuadPart - warpSample.qpcTicks) / ticksPerSecond < 0.1) {
+                const double warpHorizon = predictMs / 1000.0 +
+                    static_cast<double>(latchTime + target.pacer().latency() -
+                        warpSample.qpcTicks) / ticksPerSecond;
+                const Quat unfilteredWarp = recenterInverse * computeView(
+                    warpSample,
+                    static_cast<float>(std::clamp(warpHorizon, 0.0, 0.05)));
+                warpCamera =
+                    (camera * (lastCamera.conjugate() * unfilteredWarp)).normalized();
+            }
+        }
+
         haveRendered = true;
         lastCaptured = totalCaptured();
         lastRenderSeconds = seconds;
 
         renderer.render(
-            target, camera, options.verticalFovDeg * 3.14159265f / 180.0f,
+            target, camera, warpCamera,
+            options.verticalFovDeg * 3.14159265f / 180.0f,
             static_cast<float>(seconds), panelStorage);
         recorder.record(target, seconds, camera, sample.orientation);
         target.present(latchTime);

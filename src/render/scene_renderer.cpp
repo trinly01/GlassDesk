@@ -83,6 +83,65 @@ float4 PatternPS(PSInput input) : SV_Target {
     return float4(color, 1.0);
 }
 
+// Late-stage rotational warp (ATW-class): the wall is rendered once into an
+// overscanned target at the predicted pose, then this pass reprojects it
+// with the freshest orientation just before Present. Pose age at photon
+// drops from the whole render+present window to the warp draw itself.
+//
+// The scene texture covers `overscan` times the final angular extent, so a
+// few degrees of head rotation still lands inside rendered content. Each
+// output pixel generates a view ray in the warp camera, rotates it into
+// the render camera by deltaRotation, and projects it through the wider
+// overscan projection to find the source texel.
+cbuffer WarpConstants : register(b1) {
+    float4 deltaRow0;
+    float4 deltaRow1;
+    float4 deltaRow2;
+    float4 warpParams;  // overscan, tanHalfX, tanHalfY, unused
+};
+
+Texture2D sceneTexture : register(t1);
+SamplerState sceneSampler : register(s1);
+
+struct WarpOutput {
+    float4 pos : SV_Position;
+    float2 view : TEXCOORD0;
+};
+
+WarpOutput WarpVS(uint id : SV_VertexID) {
+    // Fullscreen triangle: positions in NDC; the interpolated TEXCOORD is
+    // each pixel's own NDC coordinate.
+    const float2 ndc[3] = {
+        float2(-1.0, 1.0), float2(3.0, 1.0), float2(-1.0, -3.0)};
+    WarpOutput output;
+    output.pos = float4(ndc[id], 0.0, 1.0);
+    output.view = ndc[id];
+    return output;
+}
+
+float4 WarpPS(WarpOutput input) : SV_Target {
+    // input.view is the pixel's NDC: +Y is up, matching the camera.
+    const float2 ndc = input.view;
+    // Ray in the warp camera: +Z forward, y up, x = ndc.x*tan(fovX/2).
+    // warpParams = (overscan, tanHalfX, tanHalfY, unused).
+    float3 ray = float3(ndc.x * warpParams.y, ndc.y * warpParams.z, 1.0);
+    // Rotate into the render camera (row-vector: dir * M), then project
+    // through the overscan projection: its tangents are `overscan` times
+    // the nominal ones.
+    const float3 src =
+        ray.x * deltaRow0.xyz + ray.y * deltaRow1.xyz + ray.z * deltaRow2.xyz;
+    if (src.z < 1e-4) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    const float2 texNdc = float2(
+        src.x / (src.z * warpParams.x * warpParams.y),
+        src.y / (src.z * warpParams.x * warpParams.z));
+    // NDC +Y is the top of the rendered target, which is texture v=0, so
+    // the vertical axis flips relative to NDC.
+    return sceneTexture.Sample(
+        sceneSampler, float2(texNdc.x * 0.5 + 0.5, 0.5 - texNdc.y * 0.5));
+}
+
 )";
 
 struct PanelConstants {
@@ -142,6 +201,12 @@ void SceneRenderer::initialize(ID3D11Device* device) {
     createPixelShader("TexturePS", texturePixelShader_);
     createPixelShader("PatternPS", patternPixelShader_);
     createPixelShader("CursorPS", cursorPixelShader_);
+    const ComPtr<ID3DBlob> warpVs = compileShader("WarpVS", "vs_5_0");
+    checkHr(
+        device->CreateVertexShader(
+            warpVs->GetBufferPointer(), warpVs->GetBufferSize(), nullptr, &warpVertexShader_),
+        "CreateVertexShader(warp)");
+    createPixelShader("WarpPS", warpPixelShader_);
 
     const CD3D11_BUFFER_DESC constantDesc(
         sizeof(PanelConstants),
@@ -149,6 +214,12 @@ void SceneRenderer::initialize(ID3D11Device* device) {
         D3D11_USAGE_DYNAMIC,
         D3D11_CPU_ACCESS_WRITE);
     checkHr(device->CreateBuffer(&constantDesc, nullptr, &constantBuffer_), "CreateBuffer");
+    const CD3D11_BUFFER_DESC warpDesc(
+        4 * sizeof(float) * 4,
+        D3D11_BIND_CONSTANT_BUFFER,
+        D3D11_USAGE_DYNAMIC,
+        D3D11_CPU_ACCESS_WRITE);
+    checkHr(device->CreateBuffer(&warpDesc, nullptr, &warpConstantBuffer_), "CreateBuffer(warp)");
 
     // The default sampler is trilinear with clamped addressing.
     const CD3D11_SAMPLER_DESC samplerDesc(D3D11_DEFAULT);
@@ -179,9 +250,32 @@ void SceneRenderer::initialize(ID3D11Device* device) {
     checkHr(device->CreateBlendState(&xorBlendDesc, &cursorXorBlend_), "CreateXorBlendState");
 }
 
+void SceneRenderer::ensureSceneTarget(ID3D11Device* device, uint32_t width, uint32_t height) {
+    if (sceneTexture_ && sceneWidth_ == width && sceneHeight_ == height) {
+        return;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    checkHr(device->CreateTexture2D(&desc, nullptr, &sceneTexture_), "CreateTexture2D(scene)");
+    checkHr(device->CreateRenderTargetView(sceneTexture_.Get(), nullptr, &sceneRtv_),
+        "CreateRenderTargetView(scene)");
+    checkHr(device->CreateShaderResourceView(sceneTexture_.Get(), nullptr, &sceneSrv_),
+        "CreateShaderResourceView(scene)");
+    sceneWidth_ = width;
+    sceneHeight_ = height;
+}
+
 void SceneRenderer::render(
     D3D11PresentTarget& target,
     const Quat& cameraOrientation,
+    const Quat& warpOrientation,
     float verticalFovRadians,
     float timeSeconds,
     std::span<const SpatialPanel> panels) {
@@ -189,14 +283,22 @@ void SceneRenderer::render(
     const float width = static_cast<float>(target.width());
     const float height = static_cast<float>(target.height());
 
+    // The wall renders into an overscanned target: kOverscan times the final
+    // angular extent in each axis, so the warp pass can rotate a few degrees
+    // without sampling outside rendered content.
+    const uint32_t sceneW = static_cast<uint32_t>(std::ceil(target.width() * kOverscan));
+    const uint32_t sceneH = static_cast<uint32_t>(std::ceil(target.height() * kOverscan));
+    ensureSceneTarget(target.device(), sceneW, sceneH);
+
+    const float sceneWidth = static_cast<float>(sceneW);
+    const float sceneHeight = static_cast<float>(sceneH);
     const float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    ID3D11RenderTargetView* rtv = target.backBufferRtv();
-    context->ClearRenderTargetView(rtv, clearColor);
-    context->OMSetRenderTargets(1, &rtv, nullptr);
+    context->ClearRenderTargetView(sceneRtv_.Get(), clearColor);
+    context->OMSetRenderTargets(1, sceneRtv_.GetAddressOf(), nullptr);
     // Panels are opaque: blend state must not depend on whatever a previous
     // pass or frame left behind.
     context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-    const CD3D11_VIEWPORT viewport(0.0f, 0.0f, width, height);
+    const CD3D11_VIEWPORT viewport(0.0f, 0.0f, sceneWidth, sceneHeight);
     context->RSSetViewports(1, &viewport);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     context->VSSetShader(vertexShader_.Get(), nullptr, 0);
@@ -205,9 +307,12 @@ void SceneRenderer::render(
     context->PSSetSamplers(0, 1, sampler_.GetAddressOf());
 
     // Camera at origin; rotating the world by the inverse head orientation
-    // keeps panels world-locked.
+    // keeps panels world-locked. The overscan projection widens the tangents
+    // by kOverscan so the texture covers more than the final view.
+    const float wideFov = 2.0f * std::atan(
+        std::tan(verticalFovRadians * 0.5f) * kOverscan);
     const Mat4 viewProj = Mat4::fromQuaternion(cameraOrientation.conjugate()) *
-        Mat4::perspectiveFovLH(verticalFovRadians, width / height, 0.05f, 100.0f);
+        Mat4::perspectiveFovLH(wideFov, sceneWidth / sceneHeight, 0.05f, 100.0f);
 
     const auto drawQuad = [&](const Mat4& world, ID3D11PixelShader* shader,
                               ID3D11ShaderResourceView* texture, uint32_t quarterTurns) {
@@ -284,6 +389,56 @@ void SceneRenderer::render(
         ID3D11ShaderResourceView* nullSrv = nullptr;
         context->PSSetShaderResources(0, 1, &nullSrv);
     }
+
+    // Late-stage rotational warp: reproject the overscanned scene with the
+    // freshest orientation into the backbuffer. The delta between the baked
+    // render pose and the warp pose is the rotation the prediction could not
+    // know; real IMU data corrects it here, ~1 ms before Present.
+    ID3D11RenderTargetView* backRtv = target.backBufferRtv();
+    context->OMSetRenderTargets(1, &backRtv, nullptr);
+    context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    const CD3D11_VIEWPORT backViewport(0.0f, 0.0f, width, height);
+    context->RSSetViewports(1, &backViewport);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(warpVertexShader_.Get(), nullptr, 0);
+    context->PSSetShader(warpPixelShader_.Get(), nullptr, 0);
+    context->VSSetConstantBuffers(1, 1, warpConstantBuffer_.GetAddressOf());
+    context->PSSetConstantBuffers(1, 1, warpConstantBuffer_.GetAddressOf());
+    context->PSSetShaderResources(1, 1, sceneSrv_.GetAddressOf());
+    context->PSSetSamplers(1, 1, sampler_.GetAddressOf());
+
+    const Quat delta = (cameraOrientation.conjugate() * warpOrientation).normalized();
+    const Mat4 deltaMat = Mat4::fromQuaternion(delta);
+    const float aspect = width / height;
+    const float tanHalfY = std::tan(verticalFovRadians * 0.5f);
+    const float tanHalfX = aspect * tanHalfY;
+    struct WarpParams {
+        float row0[4];
+        float row1[4];
+        float row2[4];
+        float params[4];
+    } warp{};
+    warp.row0[0] = deltaMat.m[0]; warp.row0[1] = deltaMat.m[1];
+    warp.row0[2] = deltaMat.m[2]; warp.row0[3] = 0.0f;
+    warp.row1[0] = deltaMat.m[4]; warp.row1[1] = deltaMat.m[5];
+    warp.row1[2] = deltaMat.m[6]; warp.row1[3] = 0.0f;
+    warp.row2[0] = deltaMat.m[8]; warp.row2[1] = deltaMat.m[9];
+    warp.row2[2] = deltaMat.m[10]; warp.row2[3] = 0.0f;
+    warp.params[0] = kOverscan;
+    warp.params[1] = tanHalfX;
+    warp.params[2] = tanHalfY;
+    warp.params[3] = 0.0f;
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    checkHr(
+        context->Map(warpConstantBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped),
+        "Map(warp constants)");
+    *static_cast<WarpParams*>(mapped.pData) = warp;
+    context->Unmap(warpConstantBuffer_.Get(), 0);
+    context->Draw(3, 0);
+
+    ID3D11ShaderResourceView* nullSceneSrv = nullptr;
+    context->PSSetShaderResources(1, 1, &nullSceneSrv);
 }
 
 } // namespace glassdesk
